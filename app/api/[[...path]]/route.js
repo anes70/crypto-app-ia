@@ -261,6 +261,87 @@ async function buildPortfolio({ solana = [], base = [], costBasis = {} }) {
 }
 
 // ============================================================================
+// Comparateur de wallets : soldes PAR wallet (non agreges) + prix dedupliques
+// ============================================================================
+async function buildComparison(wallets) {
+  // wallets: [{ chain: 'solana'|'base', address }] deja valides (max 10)
+
+  // 1. Soldes bruts par wallet, en parallele
+  const walletBalances = await Promise.all(wallets.map(async (w) => {
+    try {
+      if (w.chain === 'solana') {
+        const bals = await getSolanaBalances(w.address)
+        return bals.map(b => ({ chain: 'solana', tokenAddress: b.mint, amount: b.amount }))
+      }
+      const out = []
+      const n = await getBaseNative(w.address).catch(() => 0)
+      if (n > 0) out.push({ chain: 'base', tokenAddress: 'native', amount: n })
+      const erc20 = await getBaseErc20ViaAlchemy(w.address)
+      for (const t of erc20) out.push({ chain: 'base', tokenAddress: t.contract, amount: t.amount, symbol: t.symbol, name: t.name, logo: t.logo })
+      return out
+    } catch (e) {
+      console.error('[compare]', w.chain, w.address, e.message)
+      return []
+    }
+  }))
+
+  // 2. Prix dedupliques sur l'ensemble des tokens rencontres
+  const unique = new Map()
+  for (const bals of walletBalances) {
+    for (const b of bals) {
+      const k = `${b.chain}:${b.tokenAddress}`
+      if (!unique.has(k)) unique.set(k, b)
+    }
+  }
+  const nativePrices = await getNativePrices()
+  const priceMap = new Map()
+  await Promise.all([...unique.entries()].map(async ([k, b]) => {
+    const dex = await getDexData(b.chain, b.tokenAddress)
+    let priceUsd = dex?.priceUsd ?? null
+    let priceChange24h = dex?.priceChange24h ?? null
+    if (b.tokenAddress === 'native' && priceUsd == null) {
+      const cgId = b.chain === 'solana' ? 'solana' : 'ethereum'
+      priceUsd = nativePrices[cgId]?.usd ?? null
+      priceChange24h = nativePrices[cgId]?.usd_24h_change ?? priceChange24h
+    }
+    const isNative = b.tokenAddress === 'native'
+    const symbol = isNative
+      ? NATIVE_META[b.chain].symbol
+      : (dex?.symbol || b.symbol || b.tokenAddress.slice(0, 4).toUpperCase())
+    const logo = isNative ? NATIVE_META[b.chain].logo : (dex?.logo || b.logo || null)
+    priceMap.set(k, { priceUsd, priceChange24h, symbol, logo })
+  }))
+
+  // 3. Resume par wallet
+  return wallets.map((w, i) => {
+    const bals = walletBalances[i]
+    let totalValueUsd = 0
+    let change24hUsd = 0
+    const toks = []
+    for (const b of bals) {
+      const pm = priceMap.get(`${b.chain}:${b.tokenAddress}`) || {}
+      if (pm.priceUsd == null) continue
+      const valueUsd = pm.priceUsd * b.amount
+      if (valueUsd <= 0) continue
+      totalValueUsd += valueUsd
+      if (pm.priceChange24h != null) change24hUsd += valueUsd - valueUsd / (1 + pm.priceChange24h / 100)
+      toks.push({ symbol: pm.symbol, logo: pm.logo, valueUsd, priceChange24h: pm.priceChange24h })
+    }
+    toks.sort((a, b) => b.valueUsd - a.valueUsd)
+    const prevTotal = totalValueUsd - change24hUsd
+    return {
+      chain: w.chain,
+      address: w.address,
+      totalValueUsd,
+      change24hUsd,
+      change24hPct: prevTotal > 0 ? (change24hUsd / prevTotal) * 100 : 0,
+      tokenCount: toks.length,
+      topTokens: toks.slice(0, 4).map(t => ({ ...t, pct: totalValueUsd > 0 ? (t.valueUsd / totalValueUsd) * 100 : 0 }))
+    }
+  })
+}
+
+// ============================================================================
 // Router
 // ============================================================================
 function routeOf(req, params) {
@@ -342,6 +423,31 @@ export async function POST(req, ctx) {
       })
     } catch (err) {
       console.error('[api/portfolio]', err)
+      return NextResponse.json({ error: err.message || 'Erreur serveur' }, { status: 500 })
+    }
+  }
+
+  // ==========================================================================
+  // COMPARATEUR DE WALLETS
+  // POST /api/portfolio/compare  body: { wallets: [{ chain, address }] }
+  // ==========================================================================
+  if (route === '/portfolio/compare') {
+    try {
+      const body = await req.json().catch(() => ({}))
+      const rawWallets = Array.isArray(body.wallets) ? body.wallets : []
+      const wallets = rawWallets
+        .filter(w => w && (
+          (w.chain === 'solana' && isSolanaAddress(w.address)) ||
+          (w.chain === 'base' && isEvmAddress(w.address))
+        ))
+        .slice(0, 10)
+      if (wallets.length < 2) {
+        return NextResponse.json({ error: 'Au moins 2 wallets valides sont requis pour comparer.' }, { status: 400 })
+      }
+      const comparison = await buildComparison(wallets)
+      return NextResponse.json({ wallets: comparison, fetchedAt: Date.now() })
+    } catch (err) {
+      console.error('[api/portfolio/compare]', err)
       return NextResponse.json({ error: err.message || 'Erreur serveur' }, { status: 500 })
     }
   }

@@ -101,3 +101,64 @@
 #====================================================================================================
 # Testing Data - Main Agent and testing sub agent both should log testing data below this section
 #====================================================================================================
+
+user_problem_statement: "Web3 Portfolio Dashboard (Ledger Room). Nouvelles fonctionnalités : 1) Comparateur Wallets (comparer la performance de plusieurs wallets côte à côte), 2) Snapshots Quotidiens (sauvegarde quotidienne de la valeur totale en localStorage + courbe d'évolution long terme)."
+
+backend:
+  - task: "POST /api/portfolio/compare - comparateur de wallets"
+    implemented: true
+    working: true
+    file: "app/api/[[...path]]/route.js"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Nouvel endpoint. Body: { wallets: [{chain: 'solana'|'base', address}] }. Valide les adresses (regex Solana/EVM), exige >= 2 wallets valides (sinon 400), max 10. Récupère les soldes PAR wallet (Solana RPC / Base RPC + Alchemy ERC20), déduplique les appels de prix (DexScreener + CoinGecko natif), renvoie { wallets: [{ chain, address, totalValueUsd, change24hUsd, change24hPct, tokenCount, topTokens: [{symbol, logo, valueUsd, priceChange24h, pct}] }], fetchedAt }. Vérifié manuellement via UI: 200 en ~3s avec 2 wallets Base."
+      - working: true
+        agent: "testing"
+        comment: "✅ ALL TESTS PASSED (7/7). Tested via backend_test.py: (1) 2 Base wallets (WETH $509M+, Vitalik 0 ETH - NORMAL) -> 200 with complete structure, order preserved, all required fields present. (2) Mixed Solana+Base -> 200 with 2 entries. (3) Single wallet -> 400 with error. (4) Empty body -> 400 with error. (5) Invalid addresses -> 400 (filtered, <2 valid). (6) Regression: GET /api/health -> 200 ok:true. (7) Regression: POST /api/portfolio -> 200 with 61 positions. Response structure validated: chain, address, totalValueUsd, change24hUsd, change24hPct, tokenCount, topTokens[{symbol, logo, valueUsd, priceChange24h, pct}], fetchedAt. External APIs (Solana RPC, Base RPC, Alchemy, DexScreener, CoinGecko) all responding correctly."
+
+frontend:
+  - task: "SnapshotChart - snapshots quotidiens + courbe d'évolution"
+    implemented: true
+    working: "NA"
+    file: "app/page.js"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Snapshot upsert quotidien (1 entrée/jour, clé localStorage 'ledgerroom:snapshots') à chaque fetch portfolio réussi. AreaChart recharts si >= 2 jours, état single-point avec message si 1 jour. Vérifié par screenshot: premier snapshot affiché correctement."
+
+  - task: "WalletComparator - panneau comparateur côte à côte"
+    implemented: true
+    working: "NA"
+    file: "app/page.js"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Visible dès 2 wallets suivis. Cartes classées par valeur (#1, #2...), badge Trophy pour le meilleur performeur 24h, barres de valeur relative, top 4 tokens en chips avec %. Vérifié par screenshot avec 2 wallets Base."
+
+metadata:
+  created_by: "main_agent"
+  version: "1.0"
+  test_sequence: 2
+  run_ui: false
+
+test_plan:
+  current_focus: []
+  stuck_tasks: []
+  test_all: false
+  test_priority: "high_first"
+
+agent_communication:
+  - agent: "main"
+    message: "Tester uniquement le backend: POST /api/portfolio/compare. Cas: (1) 2 wallets Base valides (ex: 0x4200000000000000000000000000000000000006 et 0xd8dA6BF26964aF9D7eEd9e03E62B94F6DcE9c1cE) -> 200 avec structure complète, le wallet WETH doit avoir totalValueUsd > 0, le wallet Vitalik a un solde Base réel de 0 (c'est NORMAL, pas un bug). (2) Mix Solana+Base valide -> 200. (3) 1 seul wallet -> 400. (4) 0 wallet / body vide -> 400. (5) Adresses invalides filtrées: si après filtrage < 2 valides -> 400. Ne pas tester le frontend. Les autres endpoints (/api/portfolio, /api/ai/*, /api/token/history) sont pré-existants et fonctionnels - régression rapide sur /api/portfolio et /api/health suffit."
+  - agent: "testing"
+    message: "✅ Backend testing complete. POST /api/portfolio/compare is FULLY FUNCTIONAL. All 7 test scenarios passed: 2 Base wallets (WETH + Vitalik), mixed Solana+Base, single wallet error, empty body error, invalid addresses error, plus regression tests for /api/health and /api/portfolio. Response structure validated, order preservation confirmed, external APIs responding correctly. No critical issues found. Backend is production-ready."

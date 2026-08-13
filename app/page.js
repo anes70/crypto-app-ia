@@ -5,7 +5,8 @@ import {
   Wallet, Plus, X, Loader2, TrendingUp, TrendingDown, RefreshCw,
   Copy, ExternalLink, Layers, ShieldCheck, Sparkles, ArrowRight, Trash2,
   Sparkle, Target, Shield, ChevronRight, Zap, Info, Bot,
-  ArrowDownCircle, ArrowUpCircle, History, PieChart as PieIcon, BarChart3
+  ArrowDownCircle, ArrowUpCircle, History, PieChart as PieIcon, BarChart3,
+  Trophy, ArrowLeftRight, CalendarDays
 } from 'lucide-react'
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, AreaChart, Area, XAxis, YAxis } from 'recharts'
 import { formatUsd, formatPct, formatNum, shortAddr } from '@/lib/utils/format'
@@ -13,6 +14,7 @@ import { formatUsd, formatPct, formatNum, shortAddr } from '@/lib/utils/format'
 const STORAGE_KEY = 'ledgerroom:addresses'
 const CB_KEY = 'ledgerroom:costBasis'
 const TX_KEY = 'ledgerroom:transactions'
+const SNAP_KEY = 'ledgerroom:snapshots'
 const AUTO_REFRESH_MS = 60_000
 
 const CHART_COLORS = ['#5b8cff', '#1fe0a6', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#e879f9', '#22d3ee']
@@ -964,12 +966,211 @@ function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost, transa
 }
 
 // ============================================================================
+// Snapshots quotidiens - courbe d'evolution long terme
+// ============================================================================
+function SnapshotChart({ snapshots }) {
+  const data = useMemo(() => snapshots.map(s => ({ date: s.date, v: s.totalUsd })), [snapshots])
+
+  const evolution = useMemo(() => {
+    if (data.length < 2) return null
+    const first = data[0].v, last = data[data.length - 1].v
+    if (!first) return null
+    return { usd: last - first, pct: ((last - first) / first) * 100 }
+  }, [data])
+
+  const up = (evolution?.usd ?? 0) >= 0
+  const stroke = up ? '#1fe0a6' : '#ff5c72'
+
+  return (
+    <div className="glass rounded-2xl p-5">
+      <div className="mb-4 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#1fe0a6] to-[#06b6d4]"><CalendarDays className="h-4 w-4 text-white" /></div>
+          <div>
+            <h3 className="font-display text-base font-semibold">Évolution du portefeuille</h3>
+            <p className="text-[11px] text-slate-500">Snapshot quotidien de la valeur totale · {snapshots.length} jour{snapshots.length > 1 ? 's' : ''} enregistré{snapshots.length > 1 ? 's' : ''}</p>
+          </div>
+        </div>
+        {evolution && (
+          <div className="text-right">
+            <p className={`mono-num text-sm font-semibold ${up ? 'text-gain' : 'text-loss'}`}>{up ? '+' : ''}{formatUsd(evolution.usd)}</p>
+            <p className={`mono-num text-[10px] ${up ? 'text-gain' : 'text-loss'} opacity-80`}>{formatPct(evolution.pct)} depuis le début</p>
+          </div>
+        )}
+      </div>
+
+      {data.length === 0 ? (
+        <div className="flex h-40 items-center justify-center rounded-lg border border-dashed border-white/[0.06] text-xs text-slate-500">
+          Aucun snapshot enregistré pour l'instant.
+        </div>
+      ) : data.length === 1 ? (
+        <div className="flex h-40 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-white/[0.06] px-6 text-center">
+          <p className="mono-num text-2xl font-semibold text-slate-100">{formatUsd(data[0].v)}</p>
+          <p className="text-xs text-slate-500">Premier snapshot enregistré aujourd'hui ({new Date(data[0].date + 'T12:00:00').toLocaleDateString('fr-FR', { day: '2-digit', month: 'long' })}).<br />Reviens demain pour voir ta courbe d'évolution se dessiner.</p>
+        </div>
+      ) : (
+        <div className="h-48">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={data} margin={{ top: 5, right: 5, bottom: 0, left: 5 }}>
+              <defs>
+                <linearGradient id="snapGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor={stroke} stopOpacity={0.35} />
+                  <stop offset="100%" stopColor={stroke} stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <XAxis dataKey="date" tick={{ fill: '#64748b', fontSize: 10 }} tickFormatter={(d) => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { day: '2-digit', month: 'short' })} axisLine={false} tickLine={false} />
+              <YAxis domain={['auto', 'auto']} tick={{ fill: '#64748b', fontSize: 10 }} tickFormatter={(v) => formatUsd(v, { compact: true })} axisLine={false} tickLine={false} width={60} />
+              <Tooltip
+                contentStyle={{ background: '#0d1017', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, fontSize: 12 }}
+                labelFormatter={(d) => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: '2-digit', month: 'long' })}
+                formatter={(v) => [formatUsd(v), 'Valeur totale']}
+              />
+              <Area type="monotone" dataKey="v" stroke={stroke} strokeWidth={2} fill="url(#snapGrad)" dot={{ r: 3, fill: stroke, strokeWidth: 0 }} />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============================================================================
+// Comparateur de wallets
+// ============================================================================
+function WalletComparator({ addresses }) {
+  const wallets = useMemo(() => [
+    ...addresses.solana.map(a => ({ chain: 'solana', address: a })),
+    ...addresses.base.map(a => ({ chain: 'base', address: a }))
+  ], [addresses])
+
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
+
+  const walletsKey = wallets.map(w => `${w.chain}:${w.address}`).join(',')
+
+  const fetchCompare = useCallback(async () => {
+    setLoading(true); setError(null)
+    try {
+      const res = await fetch('/api/portfolio/compare', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wallets })
+      })
+      const j = await res.json()
+      if (!res.ok) throw new Error(j.error || 'Erreur comparateur')
+      setData(j.wallets || [])
+    } catch (e) { setError(e.message) }
+    finally { setLoading(false) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [walletsKey])
+
+  useEffect(() => { if (wallets.length >= 2) fetchCompare() }, [fetchCompare, wallets.length])
+
+  if (wallets.length < 2) return null
+
+  const ranked = data ? [...data].sort((a, b) => b.totalValueUsd - a.totalValueUsd) : []
+  const maxValue = ranked.length > 0 ? Math.max(...ranked.map(w => w.totalValueUsd), 1) : 1
+  const bestPerf = ranked.length > 0
+    ? ranked.filter(w => w.totalValueUsd > 0).sort((a, b) => b.change24hPct - a.change24hPct)[0]
+    : null
+
+  return (
+    <div className="glass rounded-2xl p-5">
+      <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#a855f7] to-[#5b8cff]"><ArrowLeftRight className="h-4 w-4 text-white" /></div>
+          <div>
+            <h3 className="font-display text-base font-semibold">Comparateur de wallets</h3>
+            <p className="text-[11px] text-slate-500">Performance côte à côte de tes {wallets.length} wallets</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3">
+          {bestPerf && (
+            <span className="flex items-center gap-1.5 rounded-full border border-[#f59e0b]/30 bg-[#f59e0b]/10 px-3 py-1 text-[11px] text-[#f59e0b]">
+              <Trophy className="h-3 w-3" />Top 24h : <code className="mono-num">{shortAddr(bestPerf.address)}</code> ({formatPct(bestPerf.change24hPct)})
+            </span>
+          )}
+          <button onClick={fetchCompare} disabled={loading} className="flex items-center gap-1.5 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-1.5 text-xs text-slate-300 transition hover:bg-white/[0.05] disabled:opacity-50">
+            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />Comparer
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="mb-3 rounded-lg border border-[#ff5c72]/30 bg-[#ff5c72]/10 px-3 py-2 text-xs text-[#ff5c72]">{error} <button onClick={fetchCompare} className="ml-2 underline">Réessayer</button></div>}
+
+      {loading && !data ? (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {[...Array(Math.min(wallets.length, 3))].map((_, i) => (
+            <div key={i} className="rounded-xl border border-white/[0.06] p-4">
+              <div className="skeleton mb-3 h-4 w-32" />
+              <div className="skeleton mb-2 h-8 w-40" />
+              <div className="skeleton mb-3 h-2 w-full" />
+              <div className="skeleton h-3 w-24" />
+            </div>
+          ))}
+        </div>
+      ) : ranked.length > 0 && (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {ranked.map((w, i) => {
+            const up = w.change24hUsd >= 0
+            const isBest = bestPerf && w.address === bestPerf.address && w.chain === bestPerf.chain
+            return (
+              <div key={`${w.chain}-${w.address}`} className={`relative overflow-hidden rounded-xl border p-4 transition ${isBest ? 'border-[#f59e0b]/40 bg-gradient-to-br from-[#f59e0b]/[0.06] to-transparent' : 'border-white/[0.06] bg-white/[0.015]'}`}>
+                {isBest && <Trophy className="absolute right-3 top-3 h-4 w-4 text-[#f59e0b]" />}
+                <div className="mb-3 flex items-center gap-2">
+                  <span className={`flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-bold ${i === 0 ? 'bg-[#5b8cff]/20 text-[#7ba3ff]' : 'bg-white/[0.05] text-slate-400'}`}>#{i + 1}</span>
+                  <ChainBadge chain={w.chain} />
+                  <code className="mono-num text-xs text-slate-300">{shortAddr(w.address)}</code>
+                </div>
+
+                <p className="mono-num text-2xl font-semibold text-slate-100">{formatUsd(w.totalValueUsd)}</p>
+                <div className="mt-1 flex items-center gap-2 text-xs">
+                  <span className={`mono-num inline-flex items-center gap-1 ${up ? 'text-gain' : 'text-loss'}`}>
+                    {up ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />}
+                    {formatUsd(w.change24hUsd)} ({formatPct(w.change24hPct)})
+                  </span>
+                  <span className="text-slate-600">·</span>
+                  <span className="text-slate-500">24h</span>
+                </div>
+
+                {/* Barre de valeur relative */}
+                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/[0.05]">
+                  <div className="h-full rounded-full bg-gradient-to-r from-[#5b8cff] to-[#a855f7]" style={{ width: `${Math.max((w.totalValueUsd / maxValue) * 100, 2)}%` }} />
+                </div>
+                <p className="mt-1 text-[10px] text-slate-500">{w.tokenCount} token{w.tokenCount > 1 ? 's' : ''}</p>
+
+                {/* Top tokens */}
+                {w.topTokens.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {w.topTokens.map((t, j) => (
+                      <span key={j} className="inline-flex items-center gap-1 rounded-md border border-white/[0.06] bg-white/[0.03] px-1.5 py-0.5 text-[10px] text-slate-300">
+                        {t.logo && (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={t.logo} alt="" className="h-3 w-3 rounded-full" onError={(e) => { e.currentTarget.style.display = 'none' }} />
+                        )}
+                        {t.symbol}
+                        <span className="mono-num text-slate-500">{t.pct.toFixed(0)}%</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============================================================================
 // Main App
 // ============================================================================
 function App() {
   const [addresses, setAddresses] = useState({ solana: [], base: [] })
   const [costBasis, setCostBasis] = useState({})
   const [transactions, setTransactions] = useState({}) // { "chain:address": [ {id, type, quantity, priceUsd, timestamp} ] }
+  const [snapshots, setSnapshots] = useState([]) // [ { date: 'YYYY-MM-DD', totalUsd, tokenCount, ts } ]
   const [tokens, setTokens] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -986,12 +1187,15 @@ function App() {
       if (c) { const cb = JSON.parse(c); if (cb && typeof cb === 'object') setCostBasis(cb) }
       const t = localStorage.getItem(TX_KEY)
       if (t) { const tx = JSON.parse(t); if (tx && typeof tx === 'object') setTransactions(tx) }
+      const sn = localStorage.getItem(SNAP_KEY)
+      if (sn) { const arr = JSON.parse(sn); if (Array.isArray(arr)) setSnapshots(arr) }
     } catch {}
   }, [])
 
   useEffect(() => { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(addresses)) } catch {} }, [addresses])
   useEffect(() => { try { localStorage.setItem(CB_KEY, JSON.stringify(costBasis)) } catch {} }, [costBasis])
   useEffect(() => { try { localStorage.setItem(TX_KEY, JSON.stringify(transactions)) } catch {} }, [transactions])
+  useEffect(() => { try { if (snapshots.length > 0) localStorage.setItem(SNAP_KEY, JSON.stringify(snapshots)) } catch {} }, [snapshots])
 
   const totalCount = addresses.solana.length + addresses.base.length
 
@@ -1035,6 +1239,17 @@ function App() {
       setTokens(data.positions || [])
       setMeta(data.meta || null)
       setLastFetch(data.fetchedAt || Date.now())
+
+      // Snapshot quotidien : upsert de la valeur totale du jour (mise a jour au fil de la journee)
+      const totalUsd = (data.positions || []).reduce((s, t) => s + (t.valueUsd || 0), 0)
+      if (totalUsd > 0) {
+        const today = new Date().toISOString().slice(0, 10)
+        setSnapshots(prev => {
+          const others = prev.filter(s => s.date !== today)
+          return [...others, { date: today, totalUsd, tokenCount: (data.positions || []).length, ts: Date.now() }]
+            .sort((a, b) => a.date.localeCompare(b.date))
+        })
+      }
     } catch (e) { setError(e.message || 'Impossible de recuperer le portefeuille') }
     finally { setLoading(false) }
   }, [addresses, effectiveCostBasis, totalCount])
@@ -1098,6 +1313,13 @@ function App() {
               <div className="lg:col-span-2"><TokenTable tokens={tokens} loading={loading && tokens.length === 0} onSelect={setSelected} /></div>
               <AllocationChart tokens={tokens} loading={loading && tokens.length === 0} />
             </div>
+
+            {/* Snapshots quotidiens : courbe d'evolution long terme */}
+            <SnapshotChart snapshots={snapshots} />
+
+            {/* Comparateur de wallets (visible des 2 wallets suivis) */}
+            <WalletComparator addresses={addresses} />
+
             <WalletsPanel addresses={addresses} onAdd={addAddress} onRemove={removeAddress} />
             {lastFetch && <p className="text-center text-[10px] text-slate-600">Derniere mise a jour : {new Date(lastFetch).toLocaleTimeString('fr-FR')} · Auto-refresh 60s</p>}
           </div>
