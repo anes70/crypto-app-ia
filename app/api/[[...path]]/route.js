@@ -10,6 +10,8 @@ const CONFIG = {
   solanaRpc: process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com',
   baseRpc: process.env.BASE_RPC_URL || 'https://mainnet.base.org',
   alchemyBase: process.env.ALCHEMY_BASE_API_KEY || '',
+  emergentKey: process.env.EMERGENT_LLM_KEY || '',
+  emergentModel: process.env.EMERGENT_MODEL || 'gpt-4o-mini',
   coingecko: 'https://api.coingecko.com/api/v3',
   dexscreener: 'https://api.dexscreener.com/latest/dex'
 }
@@ -158,7 +160,7 @@ const NATIVE_META = {
   base: { symbol: 'ETH', name: 'Ethereum (Base)', logo: 'https://assets.coingecko.com/coins/images/279/small/ethereum.png' }
 }
 
-async function buildPortfolio({ solana = [], base = [] }) {
+async function buildPortfolio({ solana = [], base = [], costBasis = {} }) {
   const solanaValid = solana.filter(isSolanaAddress).slice(0, 5)
   const baseValid = base.filter(isEvmAddress).slice(0, 5)
 
@@ -224,6 +226,12 @@ async function buildPortfolio({ solana = [], base = [] }) {
     const logo = meta?.logo || dex?.logo || r.logo || null
     const valueUsd = priceUsd != null ? priceUsd * r.amount : null
 
+    // PnL a partir du prix d'achat moyen fourni par l'utilisateur
+    const cbKey = `${r.chain}:${r.address}`
+    const avgBuyPrice = typeof costBasis[cbKey] === 'number' && costBasis[cbKey] > 0 ? costBasis[cbKey] : null
+    const pnlUsd = avgBuyPrice != null && priceUsd != null ? (priceUsd - avgBuyPrice) * r.amount : null
+    const pnlPct = avgBuyPrice != null && avgBuyPrice > 0 && priceUsd != null ? ((priceUsd - avgBuyPrice) / avgBuyPrice) * 100 : null
+
     return {
       chain: r.chain,
       address: r.address,
@@ -236,6 +244,9 @@ async function buildPortfolio({ solana = [], base = [] }) {
       priceChange24h,
       priceChange1h: dex?.priceChange1h ?? null,
       valueUsd,
+      avgBuyPrice,
+      pnlUsd,
+      pnlPct,
       liquidityUsd: dex?.liquidityUsd ?? null,
       volume24hUsd: dex?.volume24hUsd ?? null,
       marketCapUsd: dex?.marketCapUsd ?? null,
@@ -286,17 +297,126 @@ export async function POST(req, ctx) {
       if (solana.length === 0 && base.length === 0) {
         return NextResponse.json({ error: 'Aucune adresse fournie.' }, { status: 400 })
       }
-      const positions = await buildPortfolio({ solana, base })
+      const positions = await buildPortfolio({ solana, base, costBasis: body.costBasis || {} })
       return NextResponse.json({
         positions,
         fetchedAt: Date.now(),
         meta: {
           alchemyEnabled: Boolean(CONFIG.alchemyBase),
+          aiEnabled: Boolean(CONFIG.emergentKey),
           alchemyNote: CONFIG.alchemyBase ? null : 'Configure ALCHEMY_BASE_API_KEY pour detecter tous les tokens ERC20 sur Base.'
         }
       })
     } catch (err) {
       console.error('[api/portfolio]', err)
+      return NextResponse.json({ error: err.message || 'Erreur serveur' }, { status: 500 })
+    }
+  }
+
+  if (route === '/ai/advice') {
+    try {
+      if (!CONFIG.emergentKey) {
+        return NextResponse.json({ error: 'LLM key not configured' }, { status: 503 })
+      }
+      const body = await req.json().catch(() => ({}))
+      const t = body.token
+      if (!t || !t.symbol) {
+        return NextResponse.json({ error: 'Token invalide' }, { status: 400 })
+      }
+
+      const context = {
+        symbol: t.symbol,
+        name: t.name,
+        chain: t.chain,
+        priceUsd: t.priceUsd,
+        priceChange24h: t.priceChange24h,
+        priceChange1h: t.priceChange1h,
+        liquidityUsd: t.liquidityUsd,
+        volume24hUsd: t.volume24hUsd,
+        marketCapUsd: t.marketCapUsd,
+        quantity: t.quantity,
+        valueUsd: t.valueUsd,
+        avgBuyPrice: t.avgBuyPrice,
+        pnlPct: t.pnlPct
+      }
+
+      const systemPrompt = `Tu es un analyste crypto senior qui donne des lectures pedagogiques et prudentes. Reponds UNIQUEMENT avec un JSON valide (pas de markdown, pas de texte autour).
+
+Schema strict:
+{
+  "action": "RENFORCER" | "CONSERVER" | "VENDRE" | "ATTENDRE" | "EVITER",
+  "confidence": entier 0-100,
+  "risk": entier 0-100,
+  "horizon": "court terme" | "moyen terme" | "long terme",
+  "priceTarget": nombre ou null (en USD),
+  "stopLoss": nombre ou null (en USD),
+  "takeProfit": nombre ou null (en USD),
+  "reasoning": [3 chaines courtes en francais, chacune 15-25 mots max]
+}
+
+Regles:
+- Ne recommande RENFORCER que si liquidite > 100k USD et 24h stable (<15% de variation).
+- Recommande PRENDRE_PROFIT ou VENDRE si pnlPct > 100 ou variation 24h > 40%.
+- Recommande EVITER si liquidite < 10k USD (risque de rug).
+- Cible et stopLoss doivent etre coherents avec priceUsd (stopLoss < prix < priceTarget si RENFORCER/CONSERVER).
+- Ne devine jamais des chiffres absents; utilise null si donnee manquante.
+- Reasoning : 3 phrases concretes basees sur les DONNEES fournies (cite les chiffres).
+- Rappelle-toi : contenu educatif, jamais un conseil financier.`
+
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 25_000)
+
+      const llmRes = await fetch('https://integrations.emergentagent.com/llm/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${CONFIG.emergentKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: CONFIG.emergentModel,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: 'Analyse ce token :\n' + JSON.stringify(context, null, 2) }
+          ],
+          temperature: 0.2,
+          max_tokens: 600
+        }),
+        signal: controller.signal
+      })
+      clearTimeout(timeout)
+
+      const raw = await llmRes.text()
+      if (!llmRes.ok) {
+        console.error('[ai/advice] LLM error', llmRes.status, raw.slice(0, 400))
+        return NextResponse.json({ error: 'LLM provider error', status: llmRes.status }, { status: 502 })
+      }
+
+      const payload = JSON.parse(raw)
+      const text = payload.choices?.[0]?.message?.content || ''
+
+      // Extraire le JSON meme si entoure de markdown
+      let jsonStr = text.trim()
+      const fenceMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/)
+      if (fenceMatch) jsonStr = fenceMatch[1].trim()
+      const s = jsonStr.indexOf('{')
+      const e = jsonStr.lastIndexOf('}')
+      if (s < 0 || e < 0) {
+        return NextResponse.json({ error: 'Reponse LLM invalide', raw: text.slice(0, 300) }, { status: 502 })
+      }
+      const advice = JSON.parse(jsonStr.slice(s, e + 1))
+
+      // Validation minimale
+      const validActions = ['RENFORCER', 'CONSERVER', 'VENDRE', 'ATTENDRE', 'EVITER']
+      if (!validActions.includes(advice.action)) advice.action = 'ATTENDRE'
+      if (typeof advice.confidence !== 'number') advice.confidence = 50
+      if (!Array.isArray(advice.reasoning)) advice.reasoning = ['Analyse incomplete']
+
+      return NextResponse.json({ advice, model: CONFIG.emergentModel, generatedAt: Date.now() })
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        return NextResponse.json({ error: 'LLM timeout' }, { status: 504 })
+      }
+      console.error('[api/ai/advice]', err)
       return NextResponse.json({ error: err.message || 'Erreur serveur' }, { status: 500 })
     }
   }
