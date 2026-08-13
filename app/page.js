@@ -15,6 +15,8 @@ const STORAGE_KEY = 'ledgerroom:addresses'
 const CB_KEY = 'ledgerroom:costBasis'
 const TX_KEY = 'ledgerroom:transactions'
 const SNAP_KEY = 'ledgerroom:snapshots'
+const DUST_KEY = 'ledgerroom:dustThreshold'
+const DUST_OPTIONS = [0.01, 0.05, 0.25, 1, 5, 10]
 const AUTO_REFRESH_MS = 60_000
 
 const CHART_COLORS = ['#5b8cff', '#1fe0a6', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#e879f9', '#22d3ee']
@@ -1191,7 +1193,7 @@ function SnapshotChart({ snapshots }) {
 // ============================================================================
 // Comparateur de wallets
 // ============================================================================
-function WalletComparator({ addresses }) {
+function WalletComparator({ addresses, dustThreshold }) {
   const wallets = useMemo(() => [
     ...addresses.solana.map(a => ({ chain: 'solana', address: a })),
     ...addresses.base.map(a => ({ chain: 'base', address: a }))
@@ -1208,7 +1210,7 @@ function WalletComparator({ addresses }) {
     try {
       const res = await fetch('/api/portfolio/compare', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wallets })
+        body: JSON.stringify({ wallets, dustThresholdUsd: dustThreshold })
       })
       const j = await res.json()
       if (!res.ok) throw new Error(j.error || 'Erreur comparateur')
@@ -1216,7 +1218,7 @@ function WalletComparator({ addresses }) {
     } catch (e) { setError(e.message) }
     finally { setLoading(false) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [walletsKey])
+  }, [walletsKey, dustThreshold])
 
   useEffect(() => { if (wallets.length >= 2) fetchCompare() }, [fetchCompare, wallets.length])
 
@@ -1325,6 +1327,7 @@ function App() {
   const [costBasis, setCostBasis] = useState({})
   const [transactions, setTransactions] = useState({}) // { "chain:address": [ {id, type, quantity, priceUsd, timestamp} ] }
   const [snapshots, setSnapshots] = useState([]) // [ { date: 'YYYY-MM-DD', totalUsd, tokenCount, ts } ]
+  const [dustThreshold, setDustThreshold] = useState(0.05) // seuil "poussiere" en USD
   const [tokens, setTokens] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -1343,6 +1346,8 @@ function App() {
       if (t) { const tx = JSON.parse(t); if (tx && typeof tx === 'object') setTransactions(tx) }
       const sn = localStorage.getItem(SNAP_KEY)
       if (sn) { const arr = JSON.parse(sn); if (Array.isArray(arr)) setSnapshots(arr) }
+      const dt = localStorage.getItem(DUST_KEY)
+      if (dt != null && Number.isFinite(Number(dt))) setDustThreshold(Number(dt))
     } catch {}
   }, [])
 
@@ -1350,6 +1355,7 @@ function App() {
   useEffect(() => { try { localStorage.setItem(CB_KEY, JSON.stringify(costBasis)) } catch {} }, [costBasis])
   useEffect(() => { try { localStorage.setItem(TX_KEY, JSON.stringify(transactions)) } catch {} }, [transactions])
   useEffect(() => { try { if (snapshots.length > 0) localStorage.setItem(SNAP_KEY, JSON.stringify(snapshots)) } catch {} }, [snapshots])
+  useEffect(() => { try { localStorage.setItem(DUST_KEY, String(dustThreshold)) } catch {} }, [dustThreshold])
 
   const totalCount = addresses.solana.length + addresses.base.length
 
@@ -1387,7 +1393,7 @@ function App() {
     if (totalCount === 0) { setTokens([]); return }
     setLoading(true); setError(null)
     try {
-      const res = await fetch('/api/portfolio', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ addresses, costBasis: effectiveCostBasis }) })
+      const res = await fetch('/api/portfolio', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ addresses, costBasis: effectiveCostBasis, dustThresholdUsd: dustThreshold }) })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Erreur inconnue')
       setTokens(data.positions || [])
@@ -1406,7 +1412,7 @@ function App() {
       }
     } catch (e) { setError(e.message || 'Impossible de recuperer le portefeuille') }
     finally { setLoading(false) }
-  }, [addresses, effectiveCostBasis, totalCount])
+  }, [addresses, effectiveCostBasis, totalCount, dustThreshold])
 
   useEffect(() => {
     if (totalCount === 0) return
@@ -1414,7 +1420,7 @@ function App() {
     const id = setInterval(fetchPortfolio, AUTO_REFRESH_MS)
     return () => clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addresses.solana.join(','), addresses.base.join(','), JSON.stringify(effectiveCostBasis)])
+  }, [addresses.solana.join(','), addresses.base.join(','), JSON.stringify(effectiveCostBasis), dustThreshold])
 
   // Keep selected token in sync with fresh data
   useEffect(() => {
@@ -1442,10 +1448,25 @@ function App() {
         </div>
       )}
 
-      {meta?.dustHidden > 0 && (
+      {meta && totalCount > 0 && (
         <div className="mx-auto max-w-[1400px] px-6 pt-2">
-          <div className="flex items-center gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-4 py-2 text-[11px] text-slate-500">
-            <Info className="h-3 w-3 shrink-0" /> {meta.dustHidden} actif{meta.dustHidden > 1 ? 's' : ''} « poussière » (&lt; $0.05 ou sans prix connu) masqué{meta.dustHidden > 1 ? 's' : ''} et ignoré{meta.dustHidden > 1 ? 's' : ''} dans les calculs
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-4 py-2 text-[11px] text-slate-500">
+            <span className="flex items-center gap-2">
+              <Info className="h-3 w-3 shrink-0" />
+              {meta.dustHidden > 0
+                ? <>{meta.dustHidden} actif{meta.dustHidden > 1 ? 's' : ''} « poussière » (&lt; ${meta.dustThresholdUsd} ou sans prix connu) masqué{meta.dustHidden > 1 ? 's' : ''} et ignoré{meta.dustHidden > 1 ? 's' : ''} dans les calculs</>
+                : <>Aucun actif « poussière » sous le seuil actuel</>}
+            </span>
+            <label className="flex items-center gap-2">
+              <span className="text-slate-400">Seuil poussière</span>
+              <select
+                value={String(dustThreshold)}
+                onChange={(e) => setDustThreshold(Number(e.target.value))}
+                className="rounded-md border border-white/[0.08] bg-[#0d1017] px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-[#5b8cff]/50"
+              >
+                {DUST_OPTIONS.map(v => <option key={v} value={String(v)}>&lt; ${v}</option>)}
+              </select>
+            </label>
           </div>
         </div>
       )}
@@ -1480,7 +1501,7 @@ function App() {
             <SnapshotChart snapshots={snapshots} />
 
             {/* Comparateur de wallets (visible des 2 wallets suivis) */}
-            <WalletComparator addresses={addresses} />
+            <WalletComparator addresses={addresses} dustThreshold={dustThreshold} />
 
             <WalletsPanel addresses={addresses} onAdd={addAddress} onRemove={removeAddress} />
             {lastFetch && <p className="text-center text-[10px] text-slate-600">Derniere mise a jour : {new Date(lastFetch).toLocaleTimeString('fr-FR')} · Auto-refresh 60s</p>}

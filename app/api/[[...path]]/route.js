@@ -164,7 +164,7 @@ const NATIVE_META = {
   base: { symbol: 'ETH', name: 'Ethereum (Base)', logo: 'https://assets.coingecko.com/coins/images/279/small/ethereum.png' }
 }
 
-async function buildPortfolio({ solana = [], base = [], costBasis = {} }) {
+async function buildPortfolio({ solana = [], base = [], costBasis = {}, dustThreshold = DEFAULT_DUST_USD }) {
   const solanaValid = solana.filter(isSolanaAddress).slice(0, 5)
   const baseValid = base.filter(isEvmAddress).slice(0, 5)
 
@@ -263,19 +263,25 @@ async function buildPortfolio({ solana = [], base = [], costBasis = {} }) {
   // Filtre "poussiere" : les actifs valant moins de 5 centimes (ou sans prix
   // connu, donc valorises 0$) sont exclus du portefeuille et de tous les
   // calculs (total, PnL, allocation, IA, snapshots)
-  const kept = all.filter(p => p.valueUsd != null && p.valueUsd >= DUST_THRESHOLD_USD)
+  const kept = all.filter(p => p.valueUsd != null && p.valueUsd >= dustThreshold)
   return {
     positions: kept.sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0)),
     dustHidden: all.length - kept.length
   }
 }
 
-const DUST_THRESHOLD_USD = 0.05
+const DEFAULT_DUST_USD = 0.05
+// Seuil "poussiere" envoye par le client, borne pour rester raisonnable
+function sanitizeDust(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_DUST_USD
+  return Math.min(n, 10000)
+}
 
 // ============================================================================
 // Comparateur de wallets : soldes PAR wallet (non agreges) + prix dedupliques
 // ============================================================================
-async function buildComparison(wallets) {
+async function buildComparison(wallets, dustThreshold = DEFAULT_DUST_USD) {
   // wallets: [{ chain: 'solana'|'base', address }] deja valides (max 10)
 
   // 1. Soldes bruts par wallet, en parallele
@@ -334,7 +340,7 @@ async function buildComparison(wallets) {
       const pm = priceMap.get(`${b.chain}:${b.tokenAddress}`) || {}
       if (pm.priceUsd == null) continue
       const valueUsd = pm.priceUsd * b.amount
-      if (valueUsd < DUST_THRESHOLD_USD) continue // ignore la poussiere (< 5 centimes)
+      if (valueUsd < dustThreshold) continue // ignore la poussiere (seuil reglable)
       totalValueUsd += valueUsd
       if (pm.priceChange24h != null) change24hUsd += valueUsd - valueUsd / (1 + pm.priceChange24h / 100)
       toks.push({ symbol: pm.symbol, logo: pm.logo, valueUsd, priceChange24h: pm.priceChange24h })
@@ -530,13 +536,14 @@ export async function POST(req, ctx) {
       if (solana.length === 0 && base.length === 0) {
         return NextResponse.json({ error: 'Aucune adresse fournie.' }, { status: 400 })
       }
-      const { positions, dustHidden } = await buildPortfolio({ solana, base, costBasis: body.costBasis || {} })
+      const dustThreshold = sanitizeDust(body.dustThresholdUsd)
+      const { positions, dustHidden } = await buildPortfolio({ solana, base, costBasis: body.costBasis || {}, dustThreshold })
       return NextResponse.json({
         positions,
         fetchedAt: Date.now(),
         meta: {
           dustHidden,
-          dustThresholdUsd: DUST_THRESHOLD_USD,
+          dustThresholdUsd: dustThreshold,
           alchemyEnabled: Boolean(CONFIG.alchemyBase),
           aiEnabled: Boolean(CONFIG.emergentKey),
           alchemyNote: CONFIG.alchemyBase ? null : 'Configure ALCHEMY_BASE_API_KEY pour detecter tous les tokens ERC20 sur Base.'
@@ -565,7 +572,7 @@ export async function POST(req, ctx) {
       if (wallets.length < 2) {
         return NextResponse.json({ error: 'Au moins 2 wallets valides sont requis pour comparer.' }, { status: 400 })
       }
-      const comparison = await buildComparison(wallets)
+      const comparison = await buildComparison(wallets, sanitizeDust(body.dustThresholdUsd))
       return NextResponse.json({ wallets: comparison, fetchedAt: Date.now() })
     } catch (err) {
       console.error('[api/portfolio/compare]', err)
