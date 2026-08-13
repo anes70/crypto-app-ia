@@ -1,0 +1,305 @@
+import { NextResponse } from 'next/server'
+
+export const dynamic = 'force-dynamic'
+
+// ============================================================================
+// Configuration - toutes les cles sont OPTIONNELLES et lues cote SERVEUR.
+// Aucune cle n'est jamais exposee au frontend.
+// ============================================================================
+const CONFIG = {
+  solanaRpc: process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com',
+  baseRpc: process.env.BASE_RPC_URL || 'https://mainnet.base.org',
+  alchemyBase: process.env.ALCHEMY_BASE_API_KEY || '',
+  coingecko: 'https://api.coingecko.com/api/v3',
+  dexscreener: 'https://api.dexscreener.com/latest/dex'
+}
+
+// ============================================================================
+// Validation des adresses
+// ============================================================================
+function isSolanaAddress(a) { return typeof a === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a) }
+function isEvmAddress(a) { return typeof a === 'string' && /^0x[a-fA-F0-9]{40}$/.test(a) }
+
+// ============================================================================
+// Solana RPC (JSON-RPC brut, sans SDK)
+// ============================================================================
+async function solanaRpc(method, params) {
+  const res = await fetch(CONFIG.solanaRpc, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    cache: 'no-store'
+  })
+  if (!res.ok) throw new Error(`Solana RPC ${res.status}`)
+  const j = await res.json()
+  if (j.error) throw new Error(j.error.message || 'Solana RPC error')
+  return j.result
+}
+
+async function getSolanaBalances(owner) {
+  const balances = []
+  const [lamports, tokenAccounts] = await Promise.all([
+    solanaRpc('getBalance', [owner, { commitment: 'confirmed' }]).catch(() => ({ value: 0 })),
+    solanaRpc('getTokenAccountsByOwner', [owner, { programId: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' }, { encoding: 'jsonParsed', commitment: 'confirmed' }]).catch(() => ({ value: [] }))
+  ])
+  const sol = (lamports.value || 0) / 1_000_000_000
+  if (sol > 0) balances.push({ mint: 'native', amount: sol, decimals: 9 })
+  for (const a of (tokenAccounts.value || [])) {
+    const info = a.account?.data?.parsed?.info
+    const amt = Number(info?.tokenAmount?.uiAmount ?? 0)
+    if (amt > 0) balances.push({ mint: info.mint, amount: amt, decimals: info.tokenAmount.decimals })
+  }
+  // Token-2022
+  try {
+    const t22 = await solanaRpc('getTokenAccountsByOwner', [owner, { programId: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb' }, { encoding: 'jsonParsed', commitment: 'confirmed' }])
+    for (const a of (t22.value || [])) {
+      const info = a.account?.data?.parsed?.info
+      const amt = Number(info?.tokenAmount?.uiAmount ?? 0)
+      if (amt > 0) balances.push({ mint: info.mint, amount: amt, decimals: info.tokenAmount.decimals })
+    }
+  } catch {}
+  return balances
+}
+
+// ============================================================================
+// Base (EVM) RPC + Alchemy optionnel
+// ============================================================================
+async function evmRpc(url, method, params) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    cache: 'no-store'
+  })
+  if (!res.ok) throw new Error(`EVM RPC ${res.status}`)
+  const j = await res.json()
+  if (j.error) throw new Error(j.error.message || 'EVM RPC error')
+  return j.result
+}
+
+async function getBaseNative(addr) {
+  const hex = await evmRpc(CONFIG.baseRpc, 'eth_getBalance', [addr, 'latest'])
+  const wei = BigInt(hex)
+  return Number(wei) / 1e18
+}
+
+async function getBaseErc20ViaAlchemy(addr) {
+  if (!CONFIG.alchemyBase) return []
+  const url = `https://base-mainnet.g.alchemy.com/v2/${CONFIG.alchemyBase}`
+  try {
+    const balRes = await evmRpc(url, 'alchemy_getTokenBalances', [addr, 'erc20'])
+    const tokens = (balRes?.tokenBalances || []).filter(t => t.tokenBalance && t.tokenBalance !== '0x0' && t.tokenBalance !== '0x')
+    const withMeta = await Promise.all(tokens.slice(0, 60).map(async (t) => {
+      try {
+        const meta = await evmRpc(url, 'alchemy_getTokenMetadata', [t.contractAddress])
+        const decimals = meta?.decimals ?? 18
+        const raw = BigInt(t.tokenBalance)
+        const amt = Number(raw) / Math.pow(10, decimals)
+        if (amt <= 0) return null
+        return { contract: t.contractAddress.toLowerCase(), amount: amt, decimals, symbol: meta?.symbol || null, name: meta?.name || null, logo: meta?.logo || null }
+      } catch { return null }
+    }))
+    return withMeta.filter(Boolean)
+  } catch (err) {
+    console.error('[alchemy] erreur:', err)
+    return []
+  }
+}
+
+// ============================================================================
+// DexScreener (prix, liquidite, volume - gratuit sans cle)
+// ============================================================================
+const NATIVE_PROXY = {
+  solana: 'So11111111111111111111111111111111111111112', // wSOL
+  base: '0x4200000000000000000000000000000000000006' // wETH sur Base
+}
+
+async function getDexData(chain, address) {
+  const addr = address === 'native' ? NATIVE_PROXY[chain] : address
+  try {
+    const res = await fetch(`${CONFIG.dexscreener}/tokens/${addr}`, { cache: 'no-store' })
+    if (!res.ok) return null
+    const j = await res.json()
+    const pairs = (j.pairs || []).filter(p => (chain === 'solana' && p.chainId === 'solana') || (chain === 'base' && p.chainId === 'base'))
+    if (pairs.length === 0) return null
+    const best = pairs.sort((a,b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0))[0]
+    return {
+      symbol: best.baseToken?.symbol || null,
+      name: best.baseToken?.name || null,
+      priceUsd: best.priceUsd ? Number(best.priceUsd) : null,
+      priceChange24h: best.priceChange?.h24 ?? null,
+      priceChange1h: best.priceChange?.h1 ?? null,
+      liquidityUsd: best.liquidity?.usd ?? null,
+      volume24hUsd: best.volume?.h24 ?? null,
+      fdvUsd: best.fdv ?? null,
+      marketCapUsd: best.marketCap ?? null,
+      logo: best.info?.imageUrl || null,
+      dexUrl: best.url || null
+    }
+  } catch { return null }
+}
+
+// ============================================================================
+// CoinGecko (prix natifs SOL/ETH - gratuit sans cle)
+// ============================================================================
+async function getNativePrices() {
+  try {
+    const res = await fetch(`${CONFIG.coingecko}/simple/price?ids=solana,ethereum&vs_currencies=usd&include_24hr_change=true`, { cache: 'no-store' })
+    if (!res.ok) return {}
+    return await res.json()
+  } catch { return {} }
+}
+
+// ============================================================================
+// Construction du portefeuille
+// ============================================================================
+const NATIVE_META = {
+  solana: { symbol: 'SOL', name: 'Solana', logo: 'https://assets.coingecko.com/coins/images/4128/small/solana.png' },
+  base: { symbol: 'ETH', name: 'Ethereum (Base)', logo: 'https://assets.coingecko.com/coins/images/279/small/ethereum.png' }
+}
+
+async function buildPortfolio({ solana = [], base = [] }) {
+  const solanaValid = solana.filter(isSolanaAddress).slice(0, 5)
+  const baseValid = base.filter(isEvmAddress).slice(0, 5)
+
+  // 1. Recuperer les soldes bruts par chaine
+  const solRaw = new Map()
+  const baseRaw = new Map()
+
+  await Promise.all([
+    ...solanaValid.map(async (addr) => {
+      try {
+        const bals = await getSolanaBalances(addr)
+        for (const b of bals) {
+          const k = b.mint
+          const ex = solRaw.get(k)
+          if (ex) ex.amount += b.amount
+          else solRaw.set(k, { chain: 'solana', address: b.mint, amount: b.amount, decimals: b.decimals })
+        }
+      } catch (e) { console.error('[solana]', addr, e.message) }
+    }),
+    ...baseValid.map(async (addr) => {
+      try {
+        const n = await getBaseNative(addr)
+        if (n > 0) {
+          const ex = baseRaw.get('native')
+          if (ex) ex.amount += n
+          else baseRaw.set('native', { chain: 'base', address: 'native', amount: n, decimals: 18 })
+        }
+        const erc20 = await getBaseErc20ViaAlchemy(addr)
+        for (const t of erc20) {
+          const k = t.contract
+          const ex = baseRaw.get(k)
+          if (ex) ex.amount += t.amount
+          else baseRaw.set(k, { chain: 'base', address: k, amount: t.amount, decimals: t.decimals, symbol: t.symbol, name: t.name, logo: t.logo })
+        }
+      } catch (e) { console.error('[base]', addr, e.message) }
+    })
+  ])
+
+  const raw = [...solRaw.values(), ...baseRaw.values()]
+
+  // 2. Prix natifs SOL/ETH via CoinGecko
+  const nativePrices = await getNativePrices()
+
+  // 3. Enrichir chaque token avec DexScreener
+  const positions = await Promise.all(raw.map(async (r) => {
+    const isNative = r.address === 'native'
+    const meta = isNative ? NATIVE_META[r.chain] : null
+    const dex = await getDexData(r.chain, r.address)
+
+    let priceUsd = dex?.priceUsd ?? null
+    let priceChange24h = dex?.priceChange24h ?? null
+
+    // Fallback prix natif via CoinGecko
+    if (isNative && (priceUsd == null)) {
+      const cgId = r.chain === 'solana' ? 'solana' : 'ethereum'
+      priceUsd = nativePrices[cgId]?.usd ?? null
+      priceChange24h = nativePrices[cgId]?.usd_24h_change ?? priceChange24h
+    }
+
+    // Pour les tokens natifs, on prefere meta (ETH, SOL) plutot que le proxy WETH/wSOL de DexScreener
+    const symbol = meta?.symbol || dex?.symbol || r.symbol || r.address.slice(0, 4).toUpperCase()
+    const name = meta?.name || dex?.name || r.name || 'Token inconnu'
+    const logo = meta?.logo || dex?.logo || r.logo || null
+    const valueUsd = priceUsd != null ? priceUsd * r.amount : null
+
+    return {
+      chain: r.chain,
+      address: r.address,
+      symbol,
+      name,
+      logo,
+      quantity: r.amount,
+      decimals: r.decimals,
+      priceUsd,
+      priceChange24h,
+      priceChange1h: dex?.priceChange1h ?? null,
+      valueUsd,
+      liquidityUsd: dex?.liquidityUsd ?? null,
+      volume24hUsd: dex?.volume24hUsd ?? null,
+      marketCapUsd: dex?.marketCapUsd ?? null,
+      dexUrl: dex?.dexUrl ?? null,
+      isNative
+    }
+  }))
+
+  return positions
+    .filter(p => p.quantity > 0)
+    .sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0))
+}
+
+// ============================================================================
+// Router
+// ============================================================================
+function routeOf(req, params) {
+  const parts = params?.path || []
+  return '/' + parts.join('/')
+}
+
+export async function GET(req, ctx) {
+  const params = await ctx.params
+  const route = routeOf(req, params)
+
+  if (route === '/' || route === '/health') {
+    return NextResponse.json({
+      ok: true,
+      service: 'ledger-room',
+      time: new Date().toISOString(),
+      alchemyEnabled: Boolean(CONFIG.alchemyBase)
+    })
+  }
+
+  return NextResponse.json({ error: 'Not found' }, { status: 404 })
+}
+
+export async function POST(req, ctx) {
+  const params = await ctx.params
+  const route = routeOf(req, params)
+
+  if (route === '/portfolio') {
+    try {
+      const body = await req.json().catch(() => ({}))
+      const addresses = body.addresses || {}
+      const solana = Array.isArray(addresses.solana) ? addresses.solana : []
+      const base = Array.isArray(addresses.base) ? addresses.base : []
+      if (solana.length === 0 && base.length === 0) {
+        return NextResponse.json({ error: 'Aucune adresse fournie.' }, { status: 400 })
+      }
+      const positions = await buildPortfolio({ solana, base })
+      return NextResponse.json({
+        positions,
+        fetchedAt: Date.now(),
+        meta: {
+          alchemyEnabled: Boolean(CONFIG.alchemyBase),
+          alchemyNote: CONFIG.alchemyBase ? null : 'Configure ALCHEMY_BASE_API_KEY pour detecter tous les tokens ERC20 sur Base.'
+        }
+      })
+    } catch (err) {
+      console.error('[api/portfolio]', err)
+      return NextResponse.json({ error: err.message || 'Erreur serveur' }, { status: 500 })
+    }
+  }
+
+  return NextResponse.json({ error: 'Not found' }, { status: 404 })
+}
