@@ -145,10 +145,14 @@ async function getDexData(chain, address) {
 // CoinGecko (prix natifs SOL/ETH - gratuit sans cle)
 // ============================================================================
 async function getNativePrices() {
+  const cached = cacheGet('nativePrices')
+  if (cached) return cached
   try {
     const res = await fetch(`${CONFIG.coingecko}/simple/price?ids=solana,ethereum&vs_currencies=usd&include_24hr_change=true`, { cache: 'no-store' })
     if (!res.ok) return {}
-    return await res.json()
+    const data = await res.json()
+    if (data && (data.solana || data.ethereum)) cacheSet('nativePrices', data, NATIVE_PRICE_TTL_MS)
+    return data
   } catch { return {} }
 }
 
@@ -342,6 +346,26 @@ async function buildComparison(wallets) {
 }
 
 // ============================================================================
+// Cache memoire simple pour les appels CoinGecko (protege le rate-limit gratuit)
+// ============================================================================
+const apiCache = new Map() // key -> { data, expires }
+const SOCIAL_TTL_MS = 30 * 60 * 1000 // stats sociales : evoluent lentement
+const HISTORY_TTL_MS = 10 * 60 * 1000 // historique 7j : granularite horaire
+const NATIVE_PRICE_TTL_MS = 60 * 1000
+
+function cacheGet(key) {
+  const hit = apiCache.get(key)
+  if (hit && hit.expires > Date.now()) return hit.data
+  if (hit) apiCache.delete(key)
+  return null
+}
+
+function cacheSet(key, data, ttl) {
+  if (apiCache.size > 300) apiCache.clear()
+  apiCache.set(key, { data, expires: Date.now() + ttl })
+}
+
+// ============================================================================
 // Router
 // ============================================================================
 function routeOf(req, params) {
@@ -373,6 +397,10 @@ export async function GET(req, ctx) {
       const address = searchParams.get('address')
       if (!chain || !address) return NextResponse.json({ error: 'chain et address requis' }, { status: 400 })
 
+      const histKey = `hist:${chain}:${address}`
+      const cachedHist = cacheGet(histKey)
+      if (cachedHist) return NextResponse.json({ ...cachedHist, cached: true })
+
       let url = null
       if (address === 'native') {
         const id = chain === 'solana' ? 'solana' : 'ethereum'
@@ -384,14 +412,97 @@ export async function GET(req, ctx) {
       }
       const res = await fetch(url, { cache: 'no-store' })
       if (!res.ok) {
-        return NextResponse.json({ prices: [], source: 'none', reason: `coingecko ${res.status}` })
+        // Cache les 404 (token non reference) mais pas les 429 (rate-limit temporaire)
+        const payload = { prices: [], source: 'none', reason: `coingecko ${res.status}` }
+        if (res.status === 404) cacheSet(histKey, payload, HISTORY_TTL_MS)
+        return NextResponse.json(payload)
       }
       const data = await res.json()
       const prices = (data.prices || []).map(([t, p]) => ({ t, p }))
-      return NextResponse.json({ prices, source: 'coingecko' })
+      const payload = { prices, source: 'coingecko' }
+      if (prices.length > 0) cacheSet(histKey, payload, HISTORY_TTL_MS)
+      return NextResponse.json(payload)
     } catch (err) {
       console.error('[api/token/history]', err)
       return NextResponse.json({ prices: [], source: 'none', reason: err.message })
+    }
+  }
+
+  // ==========================================================================
+  // SOCIAL / SENTIMENT via CoinGecko (gratuit, sans cle, cache 5 min)
+  // GET /api/token/social?chain=solana|base&address=native|<mint|contract>
+  // ==========================================================================
+  if (route === '/token/social') {
+    try {
+      const { searchParams } = new URL(req.url)
+      const chain = searchParams.get('chain')
+      const address = searchParams.get('address')
+      if (!chain || !address) return NextResponse.json({ error: 'chain et address requis' }, { status: 400 })
+
+      const cacheKey = `social:${chain}:${address}`
+      const cached = cacheGet(cacheKey)
+      if (cached) return NextResponse.json({ ...cached, cached: true })
+
+      let url = null
+      const qs = 'localization=false&tickers=false&market_data=false&community_data=true&developer_data=true&sparkline=false'
+      if (address === 'native') {
+        const id = chain === 'solana' ? 'solana' : 'ethereum'
+        url = `${CONFIG.coingecko}/coins/${id}?${qs}`
+      } else {
+        const platform = chain === 'base' ? 'base' : 'solana'
+        url = `${CONFIG.coingecko}/coins/${platform}/contract/${address}?${qs}`
+      }
+
+      const res = await fetch(url, { cache: 'no-store' })
+      if (!res.ok) {
+        const payload = { found: false, rateLimited: res.status === 429, reason: `coingecko ${res.status}` }
+        // Cache aussi les 404 pour eviter de re-marteler l'API (mais pas les 429)
+        if (res.status === 404) cacheSet(cacheKey, payload, SOCIAL_TTL_MS)
+        return NextResponse.json(payload)
+      }
+
+      const j = await res.json()
+      const cd = j.community_data || {}
+      const dd = j.developer_data || {}
+      const links = j.links || {}
+      const twitterHandle = links.twitter_screen_name || null
+      const githubRepo = (links.repos_url?.github || []).filter(Boolean)[0] || null
+      const subredditUrl = links.subreddit_url && links.subreddit_url !== 'https://www.reddit.com' ? links.subreddit_url : null
+
+      const payload = {
+        found: true,
+        id: j.id || null,
+        name: j.name || null,
+        sentimentUp: j.sentiment_votes_up_percentage ?? null,
+        sentimentDown: j.sentiment_votes_down_percentage ?? null,
+        watchlistUsers: j.watchlist_portfolio_users ?? null,
+        twitter: {
+          followers: cd.twitter_followers ?? null,
+          url: twitterHandle ? `https://x.com/${twitterHandle}` : null
+        },
+        reddit: {
+          subscribers: cd.reddit_subscribers ?? null,
+          active48h: cd.reddit_accounts_active_48h ?? null,
+          posts48h: cd.reddit_average_posts_48h ?? null,
+          comments48h: cd.reddit_average_comments_48h ?? null,
+          url: subredditUrl
+        },
+        telegram: { users: cd.telegram_channel_user_count ?? null },
+        github: {
+          stars: dd.stars ?? null,
+          forks: dd.forks ?? null,
+          issues: dd.total_issues ?? null,
+          prsMerged: dd.pull_requests_merged ?? null,
+          commits4w: dd.commit_count_4_weeks ?? null,
+          contributors: dd.pull_request_contributors ?? null,
+          url: githubRepo
+        }
+      }
+      cacheSet(cacheKey, payload, SOCIAL_TTL_MS)
+      return NextResponse.json(payload)
+    } catch (err) {
+      console.error('[api/token/social]', err)
+      return NextResponse.json({ found: false, reason: err.message })
     }
   }
 

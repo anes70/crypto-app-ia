@@ -1,15 +1,15 @@
 'use client'
 
-import { useEffect, useState, useMemo, useCallback } from 'react'
+import { useEffect, useState, useMemo, useCallback, useRef } from 'react'
 import {
   Wallet, Plus, X, Loader2, TrendingUp, TrendingDown, RefreshCw,
   Copy, ExternalLink, Layers, ShieldCheck, Sparkles, ArrowRight, Trash2,
   Sparkle, Target, Shield, ChevronRight, Zap, Info, Bot,
   ArrowDownCircle, ArrowUpCircle, History, PieChart as PieIcon, BarChart3,
-  Trophy, ArrowLeftRight, CalendarDays
+  Trophy, ArrowLeftRight, CalendarDays, Twitter, Github, Star, GitFork, MessageSquare, ThumbsUp, ThumbsDown, Users
 } from 'lucide-react'
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, AreaChart, Area, XAxis, YAxis } from 'recharts'
-import { formatUsd, formatPct, formatNum, shortAddr } from '@/lib/utils/format'
+import { formatUsd, formatPct, formatNum, formatCount, shortAddr } from '@/lib/utils/format'
 
 const STORAGE_KEY = 'ledgerroom:addresses'
 const CB_KEY = 'ledgerroom:costBasis'
@@ -487,6 +487,157 @@ function PriceHistoryChart({ token }) {
 }
 
 // ============================================================================
+// Social Panel - Twitter / Reddit / GitHub / Sentiment (via CoinGecko)
+// ============================================================================
+function SocialStatCard({ icon: Icon, iconClass, title, url, rows, empty }) {
+  const hasData = rows.some(r => r.value !== '—')
+  const inner = (
+    <div className={`h-full rounded-xl border border-white/[0.06] bg-white/[0.015] p-3 transition ${url ? 'hover:border-white/[0.14] hover:bg-white/[0.04]' : ''}`}>
+      <div className="mb-2 flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <Icon className={`h-3.5 w-3.5 ${iconClass}`} />
+          <p className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">{title}</p>
+        </div>
+        {url && <ExternalLink className="h-3 w-3 text-slate-600" />}
+      </div>
+      {hasData ? (
+        <div className="space-y-1">
+          {rows.filter(r => r.value !== '—').map((r, i) => (
+            <div key={i} className="flex items-baseline justify-between gap-2">
+              <span className="text-[10px] text-slate-500">{r.label}</span>
+              <span className="mono-num text-xs font-semibold text-slate-100">{r.value}</span>
+            </div>
+          ))}
+        </div>
+      ) : url ? (
+        <p className="text-[10px] text-slate-400">Profil officiel lié · cliquer pour ouvrir</p>
+      ) : (
+        <p className="text-[10px] text-slate-600">{empty}</p>
+      )}
+    </div>
+  )
+  if (url) return <a href={url} target="_blank" rel="noreferrer" className="block h-full">{inner}</a>
+  return inner
+}
+
+function SocialPanel({ token }) {
+  const [data, setData] = useState(null) // null = loading
+  const retryRef = useRef(0)
+
+  const load = useCallback(async () => {
+    setData(null)
+    try {
+      const params = new URLSearchParams({ chain: token.chain, address: token.address })
+      const res = await fetch(`/api/token/social?${params}`)
+      const j = await res.json()
+      setData(j)
+    } catch { setData({ found: false }) }
+  }, [token.chain, token.address])
+
+  useEffect(() => { retryRef.current = 0; load() }, [load])
+
+  // Reessai automatique en cas de rate-limit CoinGecko (max 3 tentatives, 30s)
+  useEffect(() => {
+    if (data?.rateLimited && retryRef.current < 3) {
+      const t = setTimeout(() => { retryRef.current += 1; load() }, 30_000)
+      return () => clearTimeout(t)
+    }
+  }, [data, load])
+
+  const up = data?.sentimentUp
+  const down = data?.sentimentDown
+
+  return (
+    <div className="rounded-2xl border border-white/[0.08] bg-white/[0.015] p-5">
+      <div className="mb-4 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#ec4899] to-[#a855f7]"><Users className="h-4 w-4 text-white" /></div>
+          <div>
+            <h3 className="font-display text-sm font-semibold">Pouls communautaire</h3>
+            <p className="text-[10px] text-slate-500">Twitter · Reddit · GitHub · Source : CoinGecko</p>
+          </div>
+        </div>
+        {data?.watchlistUsers != null && (
+          <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[10px] text-slate-400">
+            <Star className="mr-1 inline h-2.5 w-2.5 text-[#f59e0b]" />{formatCount(data.watchlistUsers)} watchlists
+          </span>
+        )}
+      </div>
+
+      {data === null ? (
+        <div className="space-y-3">
+          <div className="skeleton h-8 w-full rounded-lg" />
+          <div className="grid grid-cols-3 gap-2">{[...Array(3)].map((_, i) => <div key={i} className="skeleton h-24 rounded-xl" />)}</div>
+        </div>
+      ) : !data.found ? (
+        data.rateLimited ? (
+          <div className="flex h-24 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-[#f59e0b]/25 bg-[#f59e0b]/[0.04] px-4 text-center text-xs text-[#f59e0b]">
+            <span>Limite de l'API CoinGecko atteinte — nouvel essai automatique dans 30 s.</span>
+            <button onClick={load} className="flex items-center gap-1.5 rounded-lg border border-[#f59e0b]/30 px-3 py-1.5 text-[11px] transition hover:bg-[#f59e0b]/10">
+              <RefreshCw className="h-3 w-3" />Réessayer
+            </button>
+          </div>
+        ) : (
+          <div className="flex h-24 items-center justify-center rounded-lg border border-dashed border-white/[0.06] px-4 text-center text-xs text-slate-500">
+            Données sociales indisponibles — ce token n'est pas référencé sur CoinGecko.
+          </div>
+        )
+      ) : (
+        <div className="space-y-3">
+          {/* Jauge de sentiment */}
+          {up != null && (
+            <div className="rounded-xl border border-white/[0.06] bg-white/[0.01] p-3">
+              <div className="mb-1.5 flex items-center justify-between text-[10px]">
+                <span className="flex items-center gap-1 text-[#1fe0a6]"><ThumbsUp className="h-3 w-3" /><span className="mono-num font-semibold">{up.toFixed(0)}%</span> haussier</span>
+                <span className="text-slate-500">Sentiment des votants CoinGecko</span>
+                <span className="flex items-center gap-1 text-[#ff5c72]">baissier <span className="mono-num font-semibold">{(down ?? 100 - up).toFixed(0)}%</span><ThumbsDown className="h-3 w-3" /></span>
+              </div>
+              <div className="flex h-2 overflow-hidden rounded-full bg-white/[0.05]">
+                <div className="h-full rounded-l-full bg-gradient-to-r from-[#1fe0a6] to-[#1fe0a6]/70" style={{ width: `${up}%` }} />
+                <div className="h-full flex-1 rounded-r-full bg-[#ff5c72]/70" />
+              </div>
+            </div>
+          )}
+
+          {/* Cartes reseaux */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <SocialStatCard
+              icon={Twitter} iconClass="text-[#5b8cff]" title="Twitter / X" url={data.twitter?.url}
+              empty="Aucun compte lié"
+              rows={[
+                { label: 'Followers', value: data.twitter?.followers != null ? formatCount(data.twitter.followers) : '—' }
+              ]}
+            />
+            <SocialStatCard
+              icon={MessageSquare} iconClass="text-[#f97316]" title="Reddit" url={data.reddit?.url}
+              empty="Aucun subreddit lié"
+              rows={[
+                { label: 'Membres', value: data.reddit?.subscribers ? formatCount(data.reddit.subscribers) : '—' },
+                { label: 'Actifs 48h', value: data.reddit?.active48h ? formatCount(data.reddit.active48h) : '—' },
+                { label: 'Posts 48h', value: data.reddit?.posts48h ? formatNum(data.reddit.posts48h) : '—' }
+              ]}
+            />
+            <SocialStatCard
+              icon={Github} iconClass="text-slate-300" title="GitHub" url={data.github?.url}
+              empty="Aucun repo lié"
+              rows={[
+                { label: 'Stars', value: data.github?.stars ? formatCount(data.github.stars) : '—' },
+                { label: 'Forks', value: data.github?.forks ? formatCount(data.github.forks) : '—' },
+                { label: 'Commits 4 sem.', value: data.github?.commits4w ? formatCount(data.github.commits4w) : '—' }
+              ]}
+            />
+          </div>
+
+          {data.telegram?.users != null && data.telegram.users > 0 && (
+            <p className="text-[10px] text-slate-500">Telegram : <span className="mono-num text-slate-300">{formatCount(data.telegram.users)}</span> membres sur le canal officiel</p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============================================================================
 // Transaction History Panel (BUY/SELL entries)
 // ============================================================================
 function TransactionPanel({ token, transactions, onAdd, onRemove }) {
@@ -933,6 +1084,9 @@ function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost, transa
 
           {/* 7d Price History */}
           <PriceHistoryChart token={token} />
+
+          {/* Social / Sentiment */}
+          <SocialPanel token={token} />
 
           {/* Transactions history */}
           <TransactionPanel token={token} transactions={transactions} onAdd={onAddTx} onRemove={onRemoveTx} />
