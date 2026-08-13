@@ -1442,6 +1442,14 @@ function App() {
         </div>
       )}
 
+      {meta?.dustHidden > 0 && (
+        <div className="mx-auto max-w-[1400px] px-6 pt-2">
+          <div className="flex items-center gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-4 py-2 text-[11px] text-slate-500">
+            <Info className="h-3 w-3 shrink-0" /> {meta.dustHidden} actif{meta.dustHidden > 1 ? 's' : ''} « poussière » (&lt; $0.05 ou sans prix connu) masqué{meta.dustHidden > 1 ? 's' : ''} et ignoré{meta.dustHidden > 1 ? 's' : ''} dans les calculs
+          </div>
+        </div>
+      )}
+
       <main className="mx-auto max-w-[1400px] px-6 py-8">
         {totalCount === 0 ? <Landing onAdd={addAddress} /> : (
           <div className="space-y-6">
