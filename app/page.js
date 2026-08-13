@@ -4,13 +4,15 @@ import { useEffect, useState, useMemo, useCallback } from 'react'
 import {
   Wallet, Plus, X, Loader2, TrendingUp, TrendingDown, RefreshCw,
   Copy, ExternalLink, Layers, ShieldCheck, Sparkles, ArrowRight, Trash2,
-  Sparkle, Target, Shield, ChevronRight, Zap, Info, Bot
+  Sparkle, Target, Shield, ChevronRight, Zap, Info, Bot,
+  ArrowDownCircle, ArrowUpCircle, History, PieChart as PieIcon, BarChart3
 } from 'lucide-react'
-import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts'
+import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, AreaChart, Area, XAxis, YAxis } from 'recharts'
 import { formatUsd, formatPct, formatNum, shortAddr } from '@/lib/utils/format'
 
 const STORAGE_KEY = 'ledgerroom:addresses'
 const CB_KEY = 'ledgerroom:costBasis'
+const TX_KEY = 'ledgerroom:transactions'
 const AUTO_REFRESH_MS = 60_000
 
 const CHART_COLORS = ['#5b8cff', '#1fe0a6', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#e879f9', '#22d3ee']
@@ -173,7 +175,7 @@ function Landing({ onAdd }) {
   )
 }
 
-function SummaryCards({ tokens, loading, addresses }) {
+function SummaryCards({ tokens, loading, addresses, realizedPnl = 0 }) {
   const totalValue = useMemo(() => tokens.reduce((s, t) => s + (t.valueUsd || 0), 0), [tokens])
   const change24hUsd = useMemo(() => tokens.reduce((s, t) => {
     if (t.valueUsd == null || t.priceChange24h == null) return s
@@ -181,15 +183,16 @@ function SummaryCards({ tokens, loading, addresses }) {
     return s + (t.valueUsd - prev)
   }, 0), [tokens])
   const change24hPct = totalValue > 0 ? (change24hUsd / (totalValue - change24hUsd)) * 100 : 0
-  const totalPnl = useMemo(() => tokens.reduce((s, t) => s + (t.pnlUsd || 0), 0), [tokens])
-  const pnlActive = tokens.some(t => t.avgBuyPrice != null)
+  const unrealizedPnl = useMemo(() => tokens.reduce((s, t) => s + (t.pnlUsd || 0), 0), [tokens])
+  const totalPnl = unrealizedPnl + realizedPnl
+  const pnlActive = tokens.some(t => t.avgBuyPrice != null) || realizedPnl !== 0
   const walletCount = addresses.solana.length + addresses.base.length
 
   const cards = [
     { label: 'Valeur totale', value: loading ? null : formatUsd(totalValue), sub: `${tokens.length} tokens · ${walletCount} wallet${walletCount > 1 ? 's' : ''}`, accent: 'from-[#5b8cff] to-[#a855f7]' },
     { label: 'Variation 24h', value: loading ? null : formatUsd(change24hUsd), sub: loading ? null : formatPct(change24hPct), subClass: change24hUsd >= 0 ? 'text-gain' : 'text-loss', accent: change24hUsd >= 0 ? 'from-[#1fe0a6] to-[#5b8cff]' : 'from-[#ff5c72] to-[#a855f7]' },
     pnlActive
-      ? { label: 'PnL realise', value: loading ? null : formatUsd(totalPnl), sub: 'Base : prix moyen', subClass: totalPnl >= 0 ? 'text-gain' : 'text-loss', accent: totalPnl >= 0 ? 'from-[#1fe0a6] to-[#5b8cff]' : 'from-[#ff5c72] to-[#f97316]' }
+      ? { label: 'PnL total', value: loading ? null : formatUsd(totalPnl), sub: `Realise ${formatUsd(realizedPnl)} · Latent ${formatUsd(unrealizedPnl)}`, subClass: totalPnl >= 0 ? 'text-gain' : 'text-loss', accent: totalPnl >= 0 ? 'from-[#1fe0a6] to-[#5b8cff]' : 'from-[#ff5c72] to-[#f97316]' }
       : { label: 'Meilleur asset', value: loading || tokens.length === 0 ? null : tokens[0]?.symbol, sub: loading || tokens.length === 0 ? null : formatUsd(tokens[0]?.valueUsd), accent: 'from-[#a855f7] to-[#ec4899]' },
     { label: 'Reseaux', value: loading ? null : `${new Set(tokens.map(t => t.chain)).size}`, sub: [addresses.solana.length > 0 ? 'Solana' : null, addresses.base.length > 0 ? 'Base' : null].filter(Boolean).join(' · ') || '—', accent: 'from-[#1fe0a6] to-[#06b6d4]' }
   ]
@@ -363,6 +366,337 @@ function WalletsPanel({ addresses, onAdd, onRemove }) {
         ))}
       </div>
       <AddressInput onAdd={onAdd} />
+    </div>
+  )
+}
+
+// ============================================================================
+// Transaction history helpers (BUY/SELL persisted in localStorage)
+// ============================================================================
+function computeTokenStats(transactions, tokenKey) {
+  const txs = (transactions[tokenKey] || []).slice().sort((a, b) => a.timestamp - b.timestamp)
+  let heldQty = 0
+  let heldCost = 0 // total USD spent for currently held units (FIFO-ish via weighted average)
+  let realizedPnl = 0
+  for (const tx of txs) {
+    if (tx.type === 'BUY') {
+      heldQty += tx.quantity
+      heldCost += tx.quantity * tx.priceUsd
+    } else if (tx.type === 'SELL') {
+      const avg = heldQty > 0 ? heldCost / heldQty : tx.priceUsd
+      const sellQty = Math.min(tx.quantity, heldQty)
+      realizedPnl += (tx.priceUsd - avg) * sellQty
+      heldQty -= sellQty
+      heldCost -= avg * sellQty
+      if (heldQty < 0) { heldQty = 0; heldCost = 0 }
+    }
+  }
+  const avgBuyPrice = heldQty > 0 ? heldCost / heldQty : null
+  return { avgBuyPrice, realizedPnl, count: txs.length, transactions: txs }
+}
+
+// ============================================================================
+// 7d Price History mini-chart
+// ============================================================================
+function PriceHistoryChart({ token }) {
+  const [prices, setPrices] = useState(null) // null=loading, []=none, [...]=data
+  const [source, setSource] = useState(null)
+
+  useEffect(() => {
+    let cancelled = false
+    setPrices(null)
+    setSource(null)
+    ;(async () => {
+      try {
+        const params = new URLSearchParams({ chain: token.chain, address: token.address })
+        const res = await fetch(`/api/token/history?${params}`)
+        const data = await res.json()
+        if (cancelled) return
+        setPrices(data.prices || [])
+        setSource(data.source)
+      } catch { if (!cancelled) setPrices([]) }
+    })()
+    return () => { cancelled = true }
+  }, [token.chain, token.address])
+
+  const chartData = useMemo(() => {
+    if (!prices || prices.length === 0) return []
+    // Downsample to ~60 points
+    const step = Math.max(1, Math.floor(prices.length / 60))
+    return prices.filter((_, i) => i % step === 0 || i === prices.length - 1).map(p => ({ t: p.t, p: p.p }))
+  }, [prices])
+
+  const change7d = useMemo(() => {
+    if (!prices || prices.length < 2) return null
+    const first = prices[0].p, last = prices[prices.length - 1].p
+    if (!first) return null
+    return ((last - first) / first) * 100
+  }, [prices])
+
+  const up = (change7d ?? 0) >= 0
+  const stroke = up ? '#1fe0a6' : '#ff5c72'
+  const gradId = `hist-${up ? 'up' : 'down'}`
+
+  return (
+    <div className="rounded-2xl border border-white/[0.08] bg-white/[0.015] p-5">
+      <div className="mb-3 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#5b8cff] to-[#06b6d4]"><BarChart3 className="h-4 w-4 text-white" /></div>
+          <div>
+            <h3 className="font-display text-sm font-semibold">Prix sur 7 jours</h3>
+            <p className="text-[10px] text-slate-500">Source : CoinGecko</p>
+          </div>
+        </div>
+        {change7d != null && (
+          <span className={`mono-num text-sm font-semibold ${up ? 'text-gain' : 'text-loss'}`}>{formatPct(change7d)}</span>
+        )}
+      </div>
+
+      {prices === null ? (
+        <div className="skeleton h-32 w-full rounded-lg" />
+      ) : chartData.length === 0 ? (
+        <div className="flex h-32 items-center justify-center rounded-lg border border-dashed border-white/[0.06] text-xs text-slate-500">
+          Historique indisponible pour ce token
+        </div>
+      ) : (
+        <div className="h-32">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={chartData} margin={{ top: 5, right: 0, bottom: 0, left: 0 }}>
+              <defs>
+                <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor={stroke} stopOpacity={0.4} />
+                  <stop offset="100%" stopColor={stroke} stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <XAxis dataKey="t" hide />
+              <YAxis domain={['dataMin', 'dataMax']} hide />
+              <Tooltip
+                contentStyle={{ background: '#0d1017', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, fontSize: 11 }}
+                labelFormatter={(t) => new Date(t).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                formatter={(v) => [formatUsd(v), 'Prix']}
+              />
+              <Area type="monotone" dataKey="p" stroke={stroke} strokeWidth={2} fill={`url(#${gradId})`} />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============================================================================
+// Transaction History Panel (BUY/SELL entries)
+// ============================================================================
+function TransactionPanel({ token, transactions, onAdd, onRemove }) {
+  const key = cbKeyOf(token)
+  const stats = useMemo(() => computeTokenStats(transactions, key), [transactions, key])
+
+  const [type, setType] = useState('BUY')
+  const [qty, setQty] = useState('')
+  const [price, setPrice] = useState('')
+  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10))
+
+  const usePrice = () => setPrice(token.priceUsd ? String(token.priceUsd.toFixed(6)) : '')
+
+  const submit = (e) => {
+    e?.preventDefault()
+    const q = parseFloat(qty), p = parseFloat(price)
+    if (!(q > 0) || !(p > 0)) return
+    const ts = new Date(date + 'T12:00:00').getTime()
+    onAdd(key, { id: crypto.randomUUID(), type, quantity: q, priceUsd: p, timestamp: ts })
+    setQty(''); setPrice('')
+  }
+
+  const realizedUp = stats.realizedPnl >= 0
+
+  return (
+    <div className="rounded-2xl border border-white/[0.08] bg-white/[0.015] p-5">
+      <div className="mb-4 flex items-center gap-2">
+        <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#a855f7] to-[#ec4899]"><History className="h-4 w-4 text-white" /></div>
+        <div>
+          <h3 className="font-display text-sm font-semibold">Historique des transactions</h3>
+          <p className="text-[10px] text-slate-500">Achats & ventes · PnL realise auto-calcule</p>
+        </div>
+      </div>
+
+      {/* Form */}
+      <form onSubmit={submit} className="space-y-2">
+        <div className="flex gap-2">
+          <button type="button" onClick={() => setType('BUY')} className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${type === 'BUY' ? 'bg-[#1fe0a6]/15 text-[#1fe0a6] ring-1 ring-[#1fe0a6]/40' : 'border border-white/[0.06] text-slate-400 hover:bg-white/[0.03]'}`}>
+            <ArrowDownCircle className="h-3.5 w-3.5" />BUY
+          </button>
+          <button type="button" onClick={() => setType('SELL')} className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${type === 'SELL' ? 'bg-[#ff5c72]/15 text-[#ff5c72] ring-1 ring-[#ff5c72]/40' : 'border border-white/[0.06] text-slate-400 hover:bg-white/[0.03]'}`}>
+            <ArrowUpCircle className="h-3.5 w-3.5" />SELL
+          </button>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <input value={qty} onChange={(e) => setQty(e.target.value)} placeholder={`Qte (${token.symbol})`} inputMode="decimal" className="rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#5b8cff]/50 focus:outline-none" />
+          <div className="relative">
+            <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-500">$</span>
+            <input value={price} onChange={(e) => setPrice(e.target.value)} placeholder="Prix" inputMode="decimal" className="w-full rounded-lg border border-white/[0.08] bg-white/[0.02] py-2 pl-6 pr-16 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#5b8cff]/50 focus:outline-none" />
+            {token.priceUsd != null && (
+              <button type="button" onClick={usePrice} className="absolute right-1 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-[9px] text-[#5b8cff] transition hover:bg-[#5b8cff]/10">Live</button>
+            )}
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="flex-1 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs text-slate-300 focus:border-[#5b8cff]/50 focus:outline-none" />
+          <button type="submit" className="rounded-lg bg-white/[0.06] px-4 py-2 text-xs font-medium text-slate-100 transition hover:bg-white/[0.1]">Ajouter</button>
+        </div>
+      </form>
+
+      {/* Stats */}
+      {stats.count > 0 && (
+        <div className="mt-4 grid grid-cols-2 gap-2 rounded-lg border border-white/[0.05] bg-white/[0.02] p-3">
+          <div>
+            <p className="text-[9px] uppercase tracking-widest text-slate-500">Prix moyen calcule</p>
+            <p className="mono-num text-sm text-slate-100">{stats.avgBuyPrice != null ? formatUsd(stats.avgBuyPrice) : '—'}</p>
+          </div>
+          <div>
+            <p className="text-[9px] uppercase tracking-widest text-slate-500">PnL realise</p>
+            <p className={`mono-num text-sm ${realizedUp ? 'text-gain' : 'text-loss'}`}>{formatUsd(stats.realizedPnl)}</p>
+          </div>
+        </div>
+      )}
+
+      {/* List */}
+      {stats.transactions.length > 0 && (
+        <div className="mt-4 space-y-1.5">
+          <p className="text-[10px] uppercase tracking-widest text-slate-500">Journal ({stats.transactions.length})</p>
+          <div className="max-h-52 space-y-1 overflow-y-auto">
+            {stats.transactions.slice().reverse().map(tx => {
+              const isBuy = tx.type === 'BUY'
+              return (
+                <div key={tx.id} className="flex items-center gap-2 rounded-lg bg-white/[0.02] px-3 py-2 text-xs">
+                  <span className={`inline-flex h-6 w-14 items-center justify-center rounded font-semibold ${isBuy ? 'bg-[#1fe0a6]/15 text-[#1fe0a6]' : 'bg-[#ff5c72]/15 text-[#ff5c72]'}`}>{tx.type}</span>
+                  <span className="mono-num flex-1 text-slate-200">{formatNum(tx.quantity)} @ {formatUsd(tx.priceUsd)}</span>
+                  <span className="text-[10px] text-slate-500">{new Date(tx.timestamp).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: '2-digit' })}</span>
+                  <button onClick={() => onRemove(key, tx.id)} className="rounded p-1 text-slate-600 transition hover:bg-[#ff5c72]/10 hover:text-[#ff5c72]"><X className="h-3 w-3" /></button>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============================================================================
+// Global Portfolio AI Analysis
+// ============================================================================
+function GlobalAnalysisModal({ tokens, onClose }) {
+  const [analysis, setAnalysis] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+
+  const run = useCallback(async () => {
+    setLoading(true); setError(null); setAnalysis(null)
+    try {
+      const res = await fetch('/api/ai/portfolio', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ positions: tokens })
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Erreur IA')
+      setAnalysis(data.analysis)
+    } catch (e) { setError(e.message) }
+    finally { setLoading(false) }
+  }, [tokens])
+
+  useEffect(() => { run() }, [run])
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const concColor = analysis?.concentrationRisk === 'elevee' ? 'text-[#ff5c72]' : analysis?.concentrationRisk === 'moyenne' ? 'text-[#f59e0b]' : 'text-[#1fe0a6]'
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center px-4">
+      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" onClick={onClose} />
+      <div className="relative w-full max-w-3xl overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0a0d14] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-white/[0.06] px-6 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#5b8cff] via-[#a855f7] to-[#1fe0a6]"><PieIcon className="h-5 w-5 text-white" /></div>
+            <div>
+              <h2 className="font-display text-lg font-bold">Analyse globale du portefeuille</h2>
+              <p className="text-[11px] text-slate-500">Emergent LLM · gpt-4o-mini</p>
+            </div>
+          </div>
+          <button onClick={onClose} className="rounded-lg p-2 text-slate-400 transition hover:bg-white/[0.05] hover:text-slate-100"><X className="h-4 w-4" /></button>
+        </div>
+
+        <div className="max-h-[75vh] overflow-y-auto p-6">
+          {loading && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 className="h-4 w-4 animate-spin" />Diagnostic en cours…</div>
+              <div className="grid grid-cols-3 gap-3">{[...Array(3)].map((_, i) => <div key={i} className="skeleton h-24 rounded-xl" />)}</div>
+              <div className="skeleton h-4 w-full" /><div className="skeleton h-4 w-5/6" /><div className="skeleton h-4 w-4/6" />
+            </div>
+          )}
+
+          {error && <div className="rounded-lg border border-[#ff5c72]/30 bg-[#ff5c72]/10 px-4 py-3 text-sm text-[#ff5c72]">{error} <button onClick={run} className="ml-2 underline">Reessayer</button></div>}
+
+          {analysis && (
+            <div className="space-y-5">
+              {/* Score grid */}
+              <div className="grid grid-cols-3 gap-3">
+                <div className="rounded-xl border border-white/[0.06] bg-gradient-to-br from-[#5b8cff]/10 to-transparent p-4">
+                  <p className="text-[10px] uppercase tracking-widest text-slate-500">Sante globale</p>
+                  <p className="mono-num mt-1 text-3xl font-bold text-[#5b8cff]">{analysis.overallScore}<span className="text-sm text-slate-500">/100</span></p>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-gradient-to-br from-[#1fe0a6]/10 to-transparent p-4">
+                  <p className="text-[10px] uppercase tracking-widest text-slate-500">Diversification</p>
+                  <p className="mono-num mt-1 text-3xl font-bold text-[#1fe0a6]">{analysis.diversificationScore}<span className="text-sm text-slate-500">/100</span></p>
+                </div>
+                <div className="rounded-xl border border-white/[0.06] bg-gradient-to-br from-[#ff5c72]/10 to-transparent p-4">
+                  <p className="text-[10px] uppercase tracking-widest text-slate-500">Risque</p>
+                  <p className="mono-num mt-1 text-3xl font-bold text-[#ff5c72]">{analysis.riskScore}<span className="text-sm text-slate-500">/100</span></p>
+                </div>
+              </div>
+
+              {/* Concentration badge */}
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-4 py-3 text-xs">
+                <span className="text-slate-500">Concentration :</span>
+                <span className={`font-semibold uppercase tracking-wider ${concColor}`}>{analysis.concentrationRisk}</span>
+                {analysis.topAsset && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-slate-500">Top asset :</span>
+                    <span className="font-semibold text-slate-200">{analysis.topAsset}</span>
+                    {analysis.topAssetPct != null && <span className="mono-num text-slate-400">({analysis.topAssetPct.toFixed(1)}%)</span>}
+                  </>
+                )}
+              </div>
+
+              {/* 3 columns: strengths / risks / recommendations */}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                <div className="rounded-xl border border-[#1fe0a6]/20 bg-[#1fe0a6]/[0.04] p-4">
+                  <p className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-widest text-[#1fe0a6]"><Sparkle className="h-3 w-3" />Points forts</p>
+                  <ul className="space-y-2 text-xs text-slate-300">{(analysis.strengths || []).map((s, i) => <li key={i} className="flex gap-2"><span className="text-[#1fe0a6]">•</span>{s}</li>)}</ul>
+                </div>
+                <div className="rounded-xl border border-[#ff5c72]/20 bg-[#ff5c72]/[0.04] p-4">
+                  <p className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-widest text-[#ff5c72]"><Shield className="h-3 w-3" />Risques</p>
+                  <ul className="space-y-2 text-xs text-slate-300">{(analysis.risks || []).map((s, i) => <li key={i} className="flex gap-2"><span className="text-[#ff5c72]">•</span>{s}</li>)}</ul>
+                </div>
+                <div className="rounded-xl border border-[#5b8cff]/20 bg-[#5b8cff]/[0.04] p-4">
+                  <p className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-widest text-[#5b8cff]"><Target className="h-3 w-3" />Recommandations</p>
+                  <ul className="space-y-2 text-xs text-slate-300">{(analysis.recommendations || []).map((s, i) => <li key={i} className="flex gap-2"><span className="text-[#5b8cff]">•</span>{s}</li>)}</ul>
+                </div>
+              </div>
+
+              <div className="flex gap-2">
+                <button onClick={run} className="flex-1 rounded-lg border border-white/[0.08] bg-white/[0.02] py-2 text-xs text-slate-300 transition hover:bg-white/[0.05]"><RefreshCw className="mr-1.5 inline h-3 w-3" />Regenerer</button>
+              </div>
+
+              <p className="rounded-lg bg-white/[0.02] p-2 text-[10px] text-slate-500"><Info className="mr-1 inline h-3 w-3 text-[#5b8cff]" />Contenu educatif uniquement. Ce diagnostic ne constitue pas un conseil financier.</p>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   )
 }
@@ -543,7 +877,7 @@ function PnlEditor({ token, currentAvg, onSave, onClear }) {
   )
 }
 
-function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost }) {
+function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost, transactions, onAddTx, onRemoveTx }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
@@ -595,6 +929,12 @@ function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost }) {
             <div className="rounded-lg border border-white/[0.05] bg-white/[0.01] p-3"><p className="text-[9px] uppercase tracking-widest text-slate-500">1h</p><p className={`mono-num mt-1 ${(token.priceChange1h ?? 0) >= 0 ? 'text-gain' : 'text-loss'}`}>{formatPct(token.priceChange1h)}</p></div>
           </div>
 
+          {/* 7d Price History */}
+          <PriceHistoryChart token={token} />
+
+          {/* Transactions history */}
+          <TransactionPanel token={token} transactions={transactions} onAdd={onAddTx} onRemove={onRemoveTx} />
+
           {/* PnL editor */}
           <PnlEditor
             token={token}
@@ -629,12 +969,14 @@ function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost }) {
 function App() {
   const [addresses, setAddresses] = useState({ solana: [], base: [] })
   const [costBasis, setCostBasis] = useState({})
+  const [transactions, setTransactions] = useState({}) // { "chain:address": [ {id, type, quantity, priceUsd, timestamp} ] }
   const [tokens, setTokens] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
   const [lastFetch, setLastFetch] = useState(null)
   const [meta, setMeta] = useState(null)
   const [selected, setSelected] = useState(null)
+  const [showGlobal, setShowGlobal] = useState(false)
 
   useEffect(() => {
     try {
@@ -642,13 +984,32 @@ function App() {
       if (s) { const p = JSON.parse(s); if (p?.solana && p?.base) setAddresses(p) }
       const c = localStorage.getItem(CB_KEY)
       if (c) { const cb = JSON.parse(c); if (cb && typeof cb === 'object') setCostBasis(cb) }
+      const t = localStorage.getItem(TX_KEY)
+      if (t) { const tx = JSON.parse(t); if (tx && typeof tx === 'object') setTransactions(tx) }
     } catch {}
   }, [])
 
   useEffect(() => { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(addresses)) } catch {} }, [addresses])
   useEffect(() => { try { localStorage.setItem(CB_KEY, JSON.stringify(costBasis)) } catch {} }, [costBasis])
+  useEffect(() => { try { localStorage.setItem(TX_KEY, JSON.stringify(transactions)) } catch {} }, [transactions])
 
   const totalCount = addresses.solana.length + addresses.base.length
+
+  // Derived cost basis : transactions overwrite manual entry per token
+  const effectiveCostBasis = useMemo(() => {
+    const cb = { ...costBasis }
+    for (const key of Object.keys(transactions)) {
+      const stats = computeTokenStats(transactions, key)
+      if (stats.avgBuyPrice != null) cb[key] = stats.avgBuyPrice
+    }
+    return cb
+  }, [costBasis, transactions])
+
+  const totalRealizedPnl = useMemo(() => {
+    let sum = 0
+    for (const key of Object.keys(transactions)) sum += computeTokenStats(transactions, key).realizedPnl
+    return sum
+  }, [transactions])
 
   const addAddress = useCallback((chain, addr) => {
     setAddresses(prev => {
@@ -661,12 +1022,14 @@ function App() {
   const removeAddress = useCallback((chain, addr) => { setAddresses(prev => ({ ...prev, [chain]: prev[chain].filter(a => a !== addr) })) }, [])
   const setCost = useCallback((k, v) => setCostBasis(prev => ({ ...prev, [k]: v })), [])
   const clearCost = useCallback((k) => setCostBasis(prev => { const n = { ...prev }; delete n[k]; return n }), [])
+  const addTx = useCallback((key, tx) => setTransactions(prev => ({ ...prev, [key]: [...(prev[key] || []), tx] })), [])
+  const removeTx = useCallback((key, id) => setTransactions(prev => ({ ...prev, [key]: (prev[key] || []).filter(t => t.id !== id) })), [])
 
   const fetchPortfolio = useCallback(async () => {
     if (totalCount === 0) { setTokens([]); return }
     setLoading(true); setError(null)
     try {
-      const res = await fetch('/api/portfolio', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ addresses, costBasis }) })
+      const res = await fetch('/api/portfolio', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ addresses, costBasis: effectiveCostBasis }) })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Erreur inconnue')
       setTokens(data.positions || [])
@@ -674,7 +1037,7 @@ function App() {
       setLastFetch(data.fetchedAt || Date.now())
     } catch (e) { setError(e.message || 'Impossible de recuperer le portefeuille') }
     finally { setLoading(false) }
-  }, [addresses, costBasis, totalCount])
+  }, [addresses, effectiveCostBasis, totalCount])
 
   useEffect(() => {
     if (totalCount === 0) return
@@ -682,7 +1045,7 @@ function App() {
     const id = setInterval(fetchPortfolio, AUTO_REFRESH_MS)
     return () => clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addresses.solana.join(','), addresses.base.join(','), JSON.stringify(costBasis)])
+  }, [addresses.solana.join(','), addresses.base.join(','), JSON.stringify(effectiveCostBasis)])
 
   // Keep selected token in sync with fresh data
   useEffect(() => {
@@ -713,7 +1076,24 @@ function App() {
       <main className="mx-auto max-w-[1400px] px-6 py-8">
         {totalCount === 0 ? <Landing onAdd={addAddress} /> : (
           <div className="space-y-6">
-            <SummaryCards tokens={tokens} loading={loading && tokens.length === 0} addresses={addresses} />
+            <SummaryCards tokens={tokens} loading={loading && tokens.length === 0} addresses={addresses} realizedPnl={totalRealizedPnl} />
+
+            {/* Global AI analysis CTA */}
+            {tokens.length > 0 && (
+              <div className="glass flex flex-col items-start justify-between gap-3 rounded-2xl border border-[#5b8cff]/20 bg-gradient-to-r from-[#5b8cff]/[0.08] via-[#a855f7]/[0.06] to-[#1fe0a6]/[0.08] p-5 sm:flex-row sm:items-center">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-[#5b8cff] via-[#a855f7] to-[#1fe0a6]"><Bot className="h-5 w-5 text-white" /></div>
+                  <div>
+                    <h3 className="font-display text-base font-semibold">Copilote IA · vue d'ensemble</h3>
+                    <p className="text-xs text-slate-400">Diagnostic global : sante, diversification, concentration, risques &amp; recommandations</p>
+                  </div>
+                </div>
+                <button onClick={() => setShowGlobal(true)} className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#5b8cff] to-[#a855f7] px-4 py-2.5 text-sm font-medium text-white shadow-lg shadow-[#5b8cff]/20 transition hover:shadow-[#5b8cff]/40">
+                  <Sparkle className="h-4 w-4" />Analyser mon portefeuille
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
               <div className="lg:col-span-2"><TokenTable tokens={tokens} loading={loading && tokens.length === 0} onSelect={setSelected} /></div>
               <AllocationChart tokens={tokens} loading={loading && tokens.length === 0} />
@@ -724,7 +1104,18 @@ function App() {
         )}
       </main>
 
-      <TokenDrawer token={selected} onClose={() => setSelected(null)} costBasis={costBasis} onSetCost={setCost} onClearCost={clearCost} />
+      <TokenDrawer
+        token={selected}
+        onClose={() => setSelected(null)}
+        costBasis={effectiveCostBasis}
+        onSetCost={setCost}
+        onClearCost={clearCost}
+        transactions={transactions}
+        onAddTx={addTx}
+        onRemoveTx={removeTx}
+      />
+
+      {showGlobal && <GlobalAnalysisModal tokens={tokens} onClose={() => setShowGlobal(false)} />}
     </div>
   )
 }

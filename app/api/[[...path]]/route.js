@@ -281,6 +281,39 @@ export async function GET(req, ctx) {
     })
   }
 
+  // ==========================================================================
+  // 7d PRICE HISTORY via CoinGecko (gratuit, sans cle)
+  // GET /api/token/history?chain=solana|base&address=native|<mint|contract>
+  // ==========================================================================
+  if (route === '/token/history') {
+    try {
+      const { searchParams } = new URL(req.url)
+      const chain = searchParams.get('chain')
+      const address = searchParams.get('address')
+      if (!chain || !address) return NextResponse.json({ error: 'chain et address requis' }, { status: 400 })
+
+      let url = null
+      if (address === 'native') {
+        const id = chain === 'solana' ? 'solana' : 'ethereum'
+        url = `${CONFIG.coingecko}/coins/${id}/market_chart?vs_currency=usd&days=7`
+      } else {
+        // CoinGecko platform ids: base = "base", solana = "solana"
+        const platform = chain === 'base' ? 'base' : 'solana'
+        url = `${CONFIG.coingecko}/coins/${platform}/contract/${address}/market_chart?vs_currency=usd&days=7`
+      }
+      const res = await fetch(url, { cache: 'no-store' })
+      if (!res.ok) {
+        return NextResponse.json({ prices: [], source: 'none', reason: `coingecko ${res.status}` })
+      }
+      const data = await res.json()
+      const prices = (data.prices || []).map(([t, p]) => ({ t, p }))
+      return NextResponse.json({ prices, source: 'coingecko' })
+    } catch (err) {
+      console.error('[api/token/history]', err)
+      return NextResponse.json({ prices: [], source: 'none', reason: err.message })
+    }
+  }
+
   return NextResponse.json({ error: 'Not found' }, { status: 404 })
 }
 
@@ -417,6 +450,90 @@ Regles:
         return NextResponse.json({ error: 'LLM timeout' }, { status: 504 })
       }
       console.error('[api/ai/advice]', err)
+      return NextResponse.json({ error: err.message || 'Erreur serveur' }, { status: 500 })
+    }
+  }
+
+  // ==========================================================================
+  // GLOBAL PORTFOLIO ANALYSIS via Emergent LLM
+  // ==========================================================================
+  if (route === '/ai/portfolio') {
+    try {
+      if (!CONFIG.emergentKey) return NextResponse.json({ error: 'LLM key not configured' }, { status: 503 })
+      const body = await req.json().catch(() => ({}))
+      const positions = Array.isArray(body.positions) ? body.positions : []
+      if (positions.length === 0) return NextResponse.json({ error: 'Aucune position fournie' }, { status: 400 })
+
+      const total = positions.reduce((s, p) => s + (p.valueUsd || 0), 0)
+      const compact = positions.slice(0, 20).map(p => ({
+        symbol: p.symbol,
+        chain: p.chain,
+        valueUsd: p.valueUsd,
+        pct: total > 0 && p.valueUsd != null ? +((p.valueUsd / total) * 100).toFixed(2) : null,
+        priceChange24h: p.priceChange24h,
+        liquidityUsd: p.liquidityUsd,
+        marketCapUsd: p.marketCapUsd,
+        pnlPct: p.pnlPct
+      }))
+      const chains = [...new Set(positions.map(p => p.chain))]
+
+      const systemPrompt = `Tu es un analyste crypto senior. Tu produis un diagnostic global de portefeuille en francais.
+Reponds UNIQUEMENT avec un JSON valide (pas de markdown, pas de texte autour).
+
+Schema strict:
+{
+  "overallScore": entier 0-100 (sante globale du portefeuille),
+  "diversificationScore": entier 0-100,
+  "riskScore": entier 0-100 (100 = tres risque),
+  "concentrationRisk": "faible" | "moyenne" | "elevee",
+  "topAsset": symbole du plus gros holding,
+  "topAssetPct": pourcentage 0-100,
+  "strengths": [3 chaines courtes en francais, chiffres cites],
+  "risks": [3 chaines courtes en francais, chiffres cites],
+  "recommendations": [3 actions concretes en francais, verbes a l'infinitif]
+}
+
+Regles:
+- Base ton analyse UNIQUEMENT sur les chiffres fournis.
+- Un portefeuille tres concentre (>60% dans 1 actif) = concentrationRisk "elevee".
+- Peu de liquidite ou beaucoup de tokens < 10k USD de liquidite = risque eleve.
+- Cite des pourcentages / montants precis dans strengths & risks.
+- Contenu educatif, jamais un conseil financier personnalise.`
+
+      const userPayload = { valeurTotaleUsd: total, nombreDePositions: positions.length, chaines: chains, positions: compact }
+
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 25_000)
+      const llmRes = await fetch('https://integrations.emergentagent.com/llm/chat/completions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${CONFIG.emergentKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: CONFIG.emergentModel,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: 'Analyse ce portefeuille :\n' + JSON.stringify(userPayload, null, 2) }
+          ],
+          temperature: 0.2,
+          max_tokens: 800
+        }),
+        signal: controller.signal
+      })
+      clearTimeout(timeout)
+
+      const raw = await llmRes.text()
+      if (!llmRes.ok) return NextResponse.json({ error: 'LLM provider error', status: llmRes.status }, { status: 502 })
+      const payload = JSON.parse(raw)
+      const text = payload.choices?.[0]?.message?.content || ''
+      let jsonStr = text.trim()
+      const fenceMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/)
+      if (fenceMatch) jsonStr = fenceMatch[1].trim()
+      const s = jsonStr.indexOf('{'), e = jsonStr.lastIndexOf('}')
+      if (s < 0 || e < 0) return NextResponse.json({ error: 'Reponse LLM invalide' }, { status: 502 })
+      const analysis = JSON.parse(jsonStr.slice(s, e + 1))
+      return NextResponse.json({ analysis, model: CONFIG.emergentModel, generatedAt: Date.now() })
+    } catch (err) {
+      if (err?.name === 'AbortError') return NextResponse.json({ error: 'LLM timeout' }, { status: 504 })
+      console.error('[api/ai/portfolio]', err)
       return NextResponse.json({ error: err.message || 'Erreur serveur' }, { status: 500 })
     }
   }
