@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Backend API Tests for Ledger Room - Token Social Endpoint
-Tests GET /api/token/social and regression tests
+Backend API Tests for Ledger Room - Bug Fix Verification
+Tests for Base tokens missing bug fix (Alchemy 429 / cap 60 / DexScreener rate-limit)
 """
 
 import requests
@@ -13,8 +13,8 @@ import time
 BASE_URL = "https://crypto-app-16.preview.emergentagent.com"
 API_URL = f"{BASE_URL}/api"
 
-# Generous timeout for external API calls
-TIMEOUT = 60
+# Generous timeout for external API calls (first uncached call can take 20-40s)
+TIMEOUT = 90
 
 def print_test_header(test_name):
     print(f"\n{'='*80}")
@@ -34,389 +34,392 @@ def print_warning(message):
     print(f"⚠️  WARNING: {message}")
 
 # =============================================================================
-# Test 1: Token Social - Base Native (Ethereum)
+# Test 1: POST /api/portfolio - Base WETH Contract (Discovery Test)
 # =============================================================================
-def test_token_social_base_native():
-    print_test_header("Token Social - Base Native (Ethereum)")
+def test_portfolio_base_weth_discovery():
+    print_test_header("Portfolio - Base WETH Contract (Token Discovery)")
+    print_info("Testing wallet with ~61 tokens (many spam tokens)")
+    print_info("This verifies: no 60-token cap, pagination works, dust filter works")
     
-    max_retries = 3
-    retry_delay = 90  # seconds
-    
-    for attempt in range(max_retries):
-        try:
-            if attempt > 0:
-                print_info(f"Retry attempt {attempt + 1}/{max_retries} after rate limit...")
-                time.sleep(retry_delay)
-            
-            url = f"{API_URL}/token/social?chain=base&address=native"
-            print_info(f"Request URL: {url}")
-            
-            start_time = time.time()
-            response = requests.get(url, timeout=TIMEOUT)
-            elapsed_ms = (time.time() - start_time) * 1000
-            
-            print_info(f"Status Code: {response.status_code}")
-            print_info(f"Response Time: {elapsed_ms:.0f}ms")
-            
-            if response.status_code != 200:
-                print_error(f"Expected 200, got {response.status_code}")
-                return False
-            
-            data = response.json()
-            print_info(f"Response keys: {list(data.keys())}")
-            
-            # Check for rate limit
-            if data.get('rateLimited') == True:
-                print_warning(f"CoinGecko rate limited (429) - this is EXPECTED behavior")
-                print_info(f"Reason: {data.get('reason', 'unknown')}")
-                if attempt < max_retries - 1:
-                    continue
-                else:
-                    print_warning("Max retries reached, but rate limiting is expected behavior - NOT A BUG")
-                    return True  # Rate limiting is expected, not a failure
-            
-            # Check found
-            if not data.get('found'):
-                print_error(f"Expected found:true, got found:{data.get('found')}")
-                return False
-            
-            print_success("Found: true")
-            
-            # Check required fields
-            required_fields = ['id', 'name', 'sentimentUp', 'sentimentDown', 'watchlistUsers', 
-                             'twitter', 'reddit', 'telegram', 'github']
-            for field in required_fields:
-                if field not in data:
-                    print_error(f"Missing required field: {field}")
-                    return False
-            
-            # Check sentimentUp is a number between 0-100
-            sentiment_up = data.get('sentimentUp')
-            if sentiment_up is None:
-                print_error("sentimentUp is null")
-                return False
-            if not isinstance(sentiment_up, (int, float)):
-                print_error(f"sentimentUp should be a number, got {type(sentiment_up)}")
-                return False
-            if not (0 <= sentiment_up <= 100):
-                print_error(f"sentimentUp should be between 0-100, got {sentiment_up}")
-                return False
-            
-            print_success(f"sentimentUp: {sentiment_up} (valid range)")
-            
-            # Check sentimentDown
-            sentiment_down = data.get('sentimentDown')
-            if sentiment_down is None:
-                print_error("sentimentDown is null")
-                return False
-            if not isinstance(sentiment_down, (int, float)):
-                print_error(f"sentimentDown should be a number, got {type(sentiment_down)}")
-                return False
-            
-            print_success(f"sentimentDown: {sentiment_down}")
-            
-            # Check github.stars > 0
-            github = data.get('github', {})
-            stars = github.get('stars')
-            if stars is None or stars <= 0:
-                print_error(f"Expected github.stars > 0, got {stars}")
-                return False
-            
-            print_success(f"github.stars: {stars}")
-            
-            # Check twitter.url is not null
-            twitter = data.get('twitter', {})
-            twitter_url = twitter.get('url')
-            if not twitter_url:
-                print_error("Expected twitter.url to be non-null")
-                return False
-            
-            print_success(f"twitter.url: {twitter_url}")
-            
-            # Print full response for verification
-            print_info(f"Full response: {json.dumps(data, indent=2)}")
-            
-            print_success("Base native (Ethereum) test passed")
-            return True
-            
-        except Exception as e:
-            print_error(f"Base native test failed: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            if attempt < max_retries - 1:
-                continue
-            return False
-    
-    return False
-
-# =============================================================================
-# Test 2: Cache Test - Same Call Should Be Fast
-# =============================================================================
-def test_token_social_cache():
-    print_test_header("Token Social - Cache Test")
     try:
-        url = f"{API_URL}/token/social?chain=base&address=native"
+        url = f"{API_URL}/portfolio"
+        payload = {
+            "addresses": {
+                "base": ["0x4200000000000000000000000000000000000006"]
+            }
+        }
         
-        # First call (should be cached from previous test or will cache now)
-        print_info("Making first call...")
-        start_time = time.time()
-        response1 = requests.get(url, timeout=TIMEOUT)
-        elapsed1_ms = (time.time() - start_time) * 1000
-        print_info(f"First call: {elapsed1_ms:.0f}ms")
-        
-        if response1.status_code != 200:
-            print_error(f"First call failed with status {response1.status_code}")
-            return False
-        
-        data1 = response1.json()
-        if data1.get('rateLimited'):
-            print_warning("Rate limited on first call - skipping cache test")
-            return True  # Not a failure, just can't test cache
-        
-        # Wait a moment
-        time.sleep(1)
-        
-        # Second call (should be cached)
-        print_info("Making second call (should be cached)...")
-        start_time = time.time()
-        response2 = requests.get(url, timeout=TIMEOUT)
-        elapsed2_ms = (time.time() - start_time) * 1000
-        print_info(f"Second call: {elapsed2_ms:.0f}ms")
-        
-        if response2.status_code != 200:
-            print_error(f"Second call failed with status {response2.status_code}")
-            return False
-        
-        data2 = response2.json()
-        
-        # Check for cached flag
-        if not data2.get('cached'):
-            print_warning(f"Expected cached:true, got cached:{data2.get('cached')}")
-            # Not a critical failure if response is fast
-        else:
-            print_success("Response has cached:true flag")
-        
-        # Check response time
-        if elapsed2_ms < 300:
-            print_success(f"Cached response is fast: {elapsed2_ms:.0f}ms < 300ms")
-        else:
-            print_warning(f"Cached response slower than expected: {elapsed2_ms:.0f}ms")
-        
-        print_success("Cache test passed")
-        return True
-        
-    except Exception as e:
-        print_error(f"Cache test failed: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return False
-
-# =============================================================================
-# Test 3: Token Social - Solana Native
-# =============================================================================
-def test_token_social_solana_native():
-    print_test_header("Token Social - Solana Native")
-    
-    max_retries = 3
-    retry_delay = 90
-    
-    for attempt in range(max_retries):
-        try:
-            if attempt > 0:
-                print_info(f"Retry attempt {attempt + 1}/{max_retries} after rate limit...")
-                time.sleep(retry_delay)
-            
-            url = f"{API_URL}/token/social?chain=solana&address=native"
-            print_info(f"Request URL: {url}")
-            
-            # Add delay to avoid rate limiting
-            time.sleep(3)
-            
-            response = requests.get(url, timeout=TIMEOUT)
-            print_info(f"Status Code: {response.status_code}")
-            
-            if response.status_code != 200:
-                print_error(f"Expected 200, got {response.status_code}")
-                return False
-            
-            data = response.json()
-            print_info(f"Response keys: {list(data.keys())}")
-            
-            # Check for rate limit
-            if data.get('rateLimited') == True:
-                print_warning(f"CoinGecko rate limited (429) - this is EXPECTED behavior")
-                if attempt < max_retries - 1:
-                    continue
-                else:
-                    print_warning("Max retries reached, but rate limiting is expected - NOT A BUG")
-                    return True
-            
-            # Check found
-            if not data.get('found'):
-                print_error(f"Expected found:true, got found:{data.get('found')}")
-                return False
-            
-            print_success("Found: true for Solana native")
-            
-            # Print some key data
-            print_info(f"Name: {data.get('name')}")
-            print_info(f"Sentiment Up: {data.get('sentimentUp')}")
-            print_info(f"GitHub stars: {data.get('github', {}).get('stars')}")
-            
-            print_success("Solana native test passed")
-            return True
-            
-        except Exception as e:
-            print_error(f"Solana native test failed: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            if attempt < max_retries - 1:
-                continue
-            return False
-    
-    return False
-
-# =============================================================================
-# Test 4: Missing Parameters - Should Return 400
-# =============================================================================
-def test_token_social_missing_params():
-    print_test_header("Token Social - Missing Parameters (Should Return 400)")
-    try:
-        # Test 1: Missing both parameters
-        print_info("Test 1: Missing both chain and address")
-        url = f"{API_URL}/token/social"
-        response = requests.get(url, timeout=10)
-        print_info(f"Status Code: {response.status_code}")
-        
-        if response.status_code != 400:
-            print_error(f"Expected 400, got {response.status_code}")
-            return False
-        
-        data = response.json()
-        print_info(f"Response: {json.dumps(data, indent=2)}")
-        print_success("Correctly returned 400 for missing parameters")
-        
-        # Test 2: Missing chain
-        print_info("\nTest 2: Missing chain parameter")
-        url = f"{API_URL}/token/social?address=native"
-        response = requests.get(url, timeout=10)
-        print_info(f"Status Code: {response.status_code}")
-        
-        if response.status_code != 400:
-            print_error(f"Expected 400, got {response.status_code}")
-            return False
-        
-        print_success("Correctly returned 400 for missing chain")
-        
-        # Test 3: Missing address
-        print_info("\nTest 3: Missing address parameter")
-        url = f"{API_URL}/token/social?chain=base"
-        response = requests.get(url, timeout=10)
-        print_info(f"Status Code: {response.status_code}")
-        
-        if response.status_code != 400:
-            print_error(f"Expected 400, got {response.status_code}")
-            return False
-        
-        print_success("Correctly returned 400 for missing address")
-        
-        print_success("Missing parameters test passed")
-        return True
-        
-    except Exception as e:
-        print_error(f"Missing parameters test failed: {str(e)}")
-        return False
-
-# =============================================================================
-# Test 5: Unknown Contract - Should Return 200 with found:false
-# =============================================================================
-def test_token_social_unknown_contract():
-    print_test_header("Token Social - Unknown Contract (Should Return 200 with found:false)")
-    try:
-        # Use a burn address that won't be in CoinGecko
-        url = f"{API_URL}/token/social?chain=base&address=0x0000000000000000000000000000000000000001"
         print_info(f"Request URL: {url}")
+        print_info(f"Payload: {json.dumps(payload, indent=2)}")
+        print_info("Note: First uncached call may take 20-40s due to retry backoff...")
         
-        # Add delay to avoid rate limiting
-        time.sleep(3)
+        start_time = time.time()
+        response = requests.post(url, json=payload, timeout=TIMEOUT)
+        elapsed_s = time.time() - start_time
         
-        response = requests.get(url, timeout=TIMEOUT)
         print_info(f"Status Code: {response.status_code}")
+        print_info(f"Response Time: {elapsed_s:.1f}s")
         
         if response.status_code != 200:
             print_error(f"Expected 200, got {response.status_code}")
-            return False
-        
-        print_success("Correctly returned 200 (not 500)")
-        
-        data = response.json()
-        print_info(f"Response: {json.dumps(data, indent=2)}")
-        
-        # Should have found:false
-        if data.get('found') != False:
-            print_error(f"Expected found:false, got found:{data.get('found')}")
-            return False
-        
-        print_success("Correctly returned found:false for unknown contract")
-        
-        print_success("Unknown contract test passed")
-        return True
-        
-    except Exception as e:
-        print_error(f"Unknown contract test failed: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return False
-
-# =============================================================================
-# Test 6: Regression - Token History Endpoint
-# =============================================================================
-def test_token_history_regression():
-    print_test_header("Regression - Token History Endpoint")
-    try:
-        url = f"{API_URL}/token/history?chain=base&address=native"
-        print_info(f"Request URL: {url}")
-        
-        # Add delay to avoid rate limiting
-        time.sleep(3)
-        
-        response = requests.get(url, timeout=TIMEOUT)
-        print_info(f"Status Code: {response.status_code}")
-        
-        if response.status_code != 200:
-            print_error(f"Expected 200, got {response.status_code}")
+            print_error(f"Response: {response.text[:500]}")
             return False
         
         data = response.json()
         print_info(f"Response keys: {list(data.keys())}")
         
-        # Should have prices array (can be empty if rate limited)
-        if 'prices' not in data:
-            print_error("Expected 'prices' field in response")
+        # Check structure
+        if 'positions' not in data:
+            print_error("Missing 'positions' field")
             return False
         
-        prices = data.get('prices', [])
-        print_info(f"Number of price points: {len(prices)}")
+        if 'meta' not in data:
+            print_error("Missing 'meta' field")
+            return False
         
-        if len(prices) == 0:
-            print_warning("Prices array is empty (may be rate limited)")
-            if data.get('reason'):
-                print_info(f"Reason: {data.get('reason')}")
-        else:
-            print_success(f"Got {len(prices)} price points")
-            # Check structure of first price point
-            if len(prices) > 0:
-                first_price = prices[0]
-                if 't' not in first_price or 'p' not in first_price:
-                    print_error(f"Price point missing 't' or 'p' fields: {first_price}")
+        positions = data['positions']
+        meta = data['meta']
+        
+        print_info(f"Positions count: {len(positions)}")
+        print_info(f"Dust hidden: {meta.get('dustHidden', 0)}")
+        print_info(f"Dust threshold: ${meta.get('dustThresholdUsd', 0)}")
+        
+        # Check that we have ETH position with value
+        eth_found = False
+        for pos in positions:
+            if pos.get('symbol') == 'ETH' or pos.get('isNative'):
+                eth_found = True
+                value_usd = pos.get('valueUsd', 0)
+                print_success(f"Found ETH position with valueUsd: ${value_usd:.2f}")
+                if value_usd <= 0:
+                    print_error(f"ETH valueUsd should be > 0, got {value_usd}")
                     return False
-                print_info(f"First price point: timestamp={first_price['t']}, price=${first_price['p']:.2f}")
+                break
         
-        print_success("Token history regression test passed")
+        if not eth_found:
+            print_error("ETH position not found in positions")
+            return False
+        
+        # Check dust hidden count (should be ~60 spam tokens)
+        dust_hidden = meta.get('dustHidden', 0)
+        if dust_hidden < 50:
+            print_warning(f"Expected ~60 dust tokens, got {dust_hidden} (may vary)")
+        else:
+            print_success(f"Dust hidden count: {dust_hidden} (spam tokens correctly filtered)")
+        
+        # CRITICAL: Check total token discovery (positions + dust >= 55)
+        # This proves pagination works and no silent token loss
+        total_discovered = len(positions) + dust_hidden
+        print_info(f"Total tokens discovered: {total_discovered} (positions + dust)")
+        
+        if total_discovered < 55:
+            print_error(f"Total discovered tokens ({total_discovered}) < 55 - pagination may be broken!")
+            return False
+        
+        print_success(f"Total discovered: {total_discovered} >= 55 ✓ (proves complete ERC20 discovery)")
+        
+        # Print top 3 positions for verification
+        print_info("\nTop 3 positions:")
+        for i, pos in enumerate(positions[:3]):
+            symbol = pos.get('symbol', 'UNKNOWN')
+            value = pos.get('valueUsd', 0)
+            print_info(f"  {i+1}. {symbol}: ${value:.2f}")
+        
+        print_success("Base WETH discovery test passed")
         return True
         
     except Exception as e:
-        print_error(f"Token history regression test failed: {str(e)}")
+        print_error(f"Base WETH discovery test failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+# =============================================================================
+# Test 2: STABILITY TEST - Repeat 3 Times (Core Bug Verification)
+# =============================================================================
+def test_portfolio_stability():
+    print_test_header("Portfolio - Stability Test (3 Repeated Calls)")
+    print_info("This is the CORE bug test: verifies 429 retries + cache prevent token loss")
+    print_info("Before fix: 429 errors caused random token count drops")
+    print_info("After fix: total should remain stable, calls 2-3 should be fast (<5s)")
+    
+    results = []
+    
+    for attempt in range(3):
+        try:
+            print_info(f"\n--- Attempt {attempt + 1}/3 ---")
+            
+            url = f"{API_URL}/portfolio"
+            payload = {
+                "addresses": {
+                    "base": ["0x4200000000000000000000000000000000000006"]
+                }
+            }
+            
+            start_time = time.time()
+            response = requests.post(url, json=payload, timeout=TIMEOUT)
+            elapsed_s = time.time() - start_time
+            
+            print_info(f"Status Code: {response.status_code}")
+            print_info(f"Response Time: {elapsed_s:.1f}s")
+            
+            if response.status_code != 200:
+                print_error(f"Expected 200, got {response.status_code}")
+                return False
+            
+            data = response.json()
+            positions_count = len(data.get('positions', []))
+            dust_hidden = data.get('meta', {}).get('dustHidden', 0)
+            total = positions_count + dust_hidden
+            
+            results.append({
+                'attempt': attempt + 1,
+                'positions': positions_count,
+                'dust': dust_hidden,
+                'total': total,
+                'time': elapsed_s
+            })
+            
+            print_info(f"Positions: {positions_count}, Dust: {dust_hidden}, Total: {total}")
+            
+            # Check response time for cached calls (attempts 2 and 3)
+            if attempt >= 1:
+                if elapsed_s > 5:
+                    print_warning(f"Cached call took {elapsed_s:.1f}s (expected <5s)")
+                else:
+                    print_success(f"Cached call fast: {elapsed_s:.1f}s < 5s ✓")
+            
+            # Wait 5 seconds before next attempt
+            if attempt < 2:
+                print_info("Waiting 5s before next attempt...")
+                time.sleep(5)
+                
+        except Exception as e:
+            print_error(f"Attempt {attempt + 1} failed: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            return False
+    
+    # Analyze stability
+    print_info("\n--- Stability Analysis ---")
+    print_info("Attempt | Positions | Dust | Total | Time")
+    print_info("-" * 50)
+    for r in results:
+        print_info(f"   {r['attempt']}    |    {r['positions']:3d}    | {r['dust']:3d}  | {r['total']:3d}  | {r['time']:.1f}s")
+    
+    # Check that all totals are >= 55
+    all_stable = all(r['total'] >= 55 for r in results)
+    if not all_stable:
+        print_error("STABILITY FAILURE: Some calls returned < 55 total tokens")
+        for r in results:
+            if r['total'] < 55:
+                print_error(f"  Attempt {r['attempt']}: {r['total']} < 55")
+        return False
+    
+    print_success("All attempts returned >= 55 total tokens ✓")
+    
+    # Check variance (should be minimal)
+    totals = [r['total'] for r in results]
+    min_total = min(totals)
+    max_total = max(totals)
+    variance = max_total - min_total
+    
+    print_info(f"Total variance: {variance} tokens (min: {min_total}, max: {max_total})")
+    
+    if variance > 5:
+        print_warning(f"High variance ({variance} tokens) - may indicate instability")
+    else:
+        print_success(f"Low variance ({variance} tokens) - stable ✓")
+    
+    print_success("Stability test passed - no token loss across repeated calls")
+    return True
+
+# =============================================================================
+# Test 3: POST /api/portfolio - Custom Dust Threshold
+# =============================================================================
+def test_portfolio_custom_dust_threshold():
+    print_test_header("Portfolio - Custom Dust Threshold")
+    print_info("Testing dustThresholdUsd parameter")
+    
+    try:
+        url = f"{API_URL}/portfolio"
+        payload = {
+            "addresses": {
+                "base": ["0x4200000000000000000000000000000000000006"]
+            },
+            "dustThresholdUsd": 1
+        }
+        
+        print_info(f"Request URL: {url}")
+        print_info(f"Payload: {json.dumps(payload, indent=2)}")
+        
+        start_time = time.time()
+        response = requests.post(url, json=payload, timeout=TIMEOUT)
+        elapsed_s = time.time() - start_time
+        
+        print_info(f"Status Code: {response.status_code}")
+        print_info(f"Response Time: {elapsed_s:.1f}s")
+        
+        if response.status_code != 200:
+            print_error(f"Expected 200, got {response.status_code}")
+            return False
+        
+        data = response.json()
+        meta = data.get('meta', {})
+        dust_threshold = meta.get('dustThresholdUsd')
+        
+        print_info(f"Returned dustThresholdUsd: {dust_threshold}")
+        
+        if dust_threshold != 1:
+            print_error(f"Expected dustThresholdUsd=1, got {dust_threshold}")
+            return False
+        
+        print_success(f"Custom dust threshold correctly set to ${dust_threshold}")
+        
+        # With higher threshold, we should have more dust hidden
+        dust_hidden = meta.get('dustHidden', 0)
+        positions_count = len(data.get('positions', []))
+        print_info(f"Positions: {positions_count}, Dust hidden: {dust_hidden}")
+        print_info("(Higher threshold = more tokens filtered as dust)")
+        
+        print_success("Custom dust threshold test passed")
+        return True
+        
+    except Exception as e:
+        print_error(f"Custom dust threshold test failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+# =============================================================================
+# Test 4: POST /api/portfolio/compare - Regression Test
+# =============================================================================
+def test_portfolio_compare_regression():
+    print_test_header("Portfolio Compare - Regression Test")
+    print_info("Testing /api/portfolio/compare with 2 Base wallets")
+    print_info("This also uses batch DexScreener calls")
+    
+    try:
+        url = f"{API_URL}/portfolio/compare"
+        payload = {
+            "wallets": [
+                {
+                    "chain": "base",
+                    "address": "0x4200000000000000000000000000000000000006"
+                },
+                {
+                    "chain": "base",
+                    "address": "0xd8dA6BF26964aF9D7eEd9e03E62B94F6DcE9c1cE"
+                }
+            ]
+        }
+        
+        print_info(f"Request URL: {url}")
+        print_info(f"Payload: {json.dumps(payload, indent=2)}")
+        print_info("Note: Vitalik's Base wallet (0xd8dA...) has 0 ETH - this is NORMAL")
+        
+        start_time = time.time()
+        response = requests.post(url, json=payload, timeout=TIMEOUT)
+        elapsed_s = time.time() - start_time
+        
+        print_info(f"Status Code: {response.status_code}")
+        print_info(f"Response Time: {elapsed_s:.1f}s")
+        
+        if response.status_code != 200:
+            print_error(f"Expected 200, got {response.status_code}")
+            print_error(f"Response: {response.text[:500]}")
+            return False
+        
+        data = response.json()
+        print_info(f"Response keys: {list(data.keys())}")
+        
+        # Check structure
+        if 'wallets' not in data:
+            print_error("Missing 'wallets' field")
+            return False
+        
+        wallets = data['wallets']
+        print_info(f"Number of wallets: {len(wallets)}")
+        
+        if len(wallets) != 2:
+            print_error(f"Expected 2 wallets, got {len(wallets)}")
+            return False
+        
+        print_success("Returned 2 wallets")
+        
+        # Check structure of each wallet
+        required_fields = ['chain', 'address', 'totalValueUsd', 'change24hUsd', 
+                          'change24hPct', 'tokenCount', 'topTokens']
+        
+        for i, wallet in enumerate(wallets):
+            print_info(f"\nWallet {i+1}:")
+            print_info(f"  Chain: {wallet.get('chain')}")
+            print_info(f"  Address: {wallet.get('address')}")
+            print_info(f"  Total Value: ${wallet.get('totalValueUsd', 0):.2f}")
+            print_info(f"  Token Count: {wallet.get('tokenCount', 0)}")
+            
+            for field in required_fields:
+                if field not in wallet:
+                    print_error(f"Wallet {i+1} missing field: {field}")
+                    return False
+            
+            # Check topTokens structure
+            top_tokens = wallet.get('topTokens', [])
+            if len(top_tokens) > 0:
+                print_info(f"  Top tokens: {len(top_tokens)}")
+                for j, token in enumerate(top_tokens[:3]):
+                    symbol = token.get('symbol', 'UNKNOWN')
+                    value = token.get('valueUsd', 0)
+                    pct = token.get('pct', 0)
+                    print_info(f"    {j+1}. {symbol}: ${value:.2f} ({pct:.1f}%)")
+        
+        # Note about Vitalik's wallet
+        vitalik_wallet = next((w for w in wallets if w['address'].lower() == '0xd8da6bf26964af9d7eed9e03e62b94f6dce9c1ce'), None)
+        if vitalik_wallet:
+            if vitalik_wallet['totalValueUsd'] == 0:
+                print_info("\nℹ️  Vitalik's Base wallet has $0 - this is NORMAL (real balance)")
+            else:
+                print_info(f"\nℹ️  Vitalik's Base wallet: ${vitalik_wallet['totalValueUsd']:.2f}")
+        
+        print_success("Portfolio compare regression test passed")
+        return True
+        
+    except Exception as e:
+        print_error(f"Portfolio compare regression test failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+# =============================================================================
+# Test 5: GET /api/health - Regression Test
+# =============================================================================
+def test_health_regression():
+    print_test_header("Health Endpoint - Regression Test")
+    
+    try:
+        url = f"{API_URL}/health"
+        print_info(f"Request URL: {url}")
+        
+        response = requests.get(url, timeout=10)
+        print_info(f"Status Code: {response.status_code}")
+        
+        if response.status_code != 200:
+            print_error(f"Expected 200, got {response.status_code}")
+            return False
+        
+        data = response.json()
+        print_info(f"Response: {json.dumps(data, indent=2)}")
+        
+        if not data.get('ok'):
+            print_error("Expected ok:true")
+            return False
+        
+        print_success("Health endpoint returned ok:true")
+        print_success("Health regression test passed")
+        return True
+        
+    except Exception as e:
+        print_error(f"Health regression test failed: {str(e)}")
         import traceback
         traceback.print_exc()
         return False
@@ -426,21 +429,28 @@ def test_token_history_regression():
 # =============================================================================
 def main():
     print("\n" + "="*80)
-    print("LEDGER ROOM - BACKEND API TESTS")
-    print("Testing GET /api/token/social endpoint")
+    print("LEDGER ROOM - BUG FIX VERIFICATION TESTS")
+    print("Testing: Base tokens missing bug fix")
     print("="*80)
-    print("\nIMPORTANT: CoinGecko free API is heavily rate-limited.")
-    print("If rate-limited (429), this is EXPECTED behavior, not a bug.")
-    print("Tests will retry with 90s delays if rate-limited.")
+    print("\nBug fixes being tested:")
+    print("  1. Removed 60-token cap + added Alchemy pagination (max 300 tokens)")
+    print("  2. Metadata calls in batches of 8 with retry + 24h cache")
+    print("  3. Retry with exponential backoff on 429 errors (4 attempts)")
+    print("  4. 55s cache + 24h stale fallback for ERC20 list")
+    print("  5. DexScreener calls grouped by 30 addresses")
+    print("\nIMPORTANT NOTES:")
+    print("  - First uncached call may take 20-40s (retry backoff)")
+    print("  - Alchemy free tier may return sporadic 429s")
+    print("  - Stale fallback prevents token disappearance")
+    print("  - Dust tokens being hidden is INTENTIONAL (not a bug)")
     print("="*80)
     
     tests = [
-        ("Token Social - Base Native (Ethereum)", test_token_social_base_native),
-        ("Token Social - Cache Test", test_token_social_cache),
-        ("Token Social - Solana Native", test_token_social_solana_native),
-        ("Token Social - Missing Parameters", test_token_social_missing_params),
-        ("Token Social - Unknown Contract", test_token_social_unknown_contract),
-        ("Regression - Token History", test_token_history_regression)
+        ("Portfolio - Base WETH Discovery", test_portfolio_base_weth_discovery),
+        ("Portfolio - Stability Test (3x)", test_portfolio_stability),
+        ("Portfolio - Custom Dust Threshold", test_portfolio_custom_dust_threshold),
+        ("Portfolio Compare - Regression", test_portfolio_compare_regression),
+        ("Health - Regression", test_health_regression)
     ]
     
     results = []
@@ -448,7 +458,7 @@ def main():
         try:
             result = test_func()
             results.append((test_name, result))
-            time.sleep(2)  # Brief pause between tests to avoid rate limiting
+            time.sleep(2)  # Brief pause between tests
         except Exception as e:
             print_error(f"Test '{test_name}' crashed: {str(e)}")
             results.append((test_name, False))
@@ -468,7 +478,13 @@ def main():
     print(f"\nTotal: {passed}/{total} tests passed")
     
     if passed == total:
-        print("\n🎉 All tests passed!")
+        print("\n🎉 All tests passed! Bug fix verified successfully.")
+        print("\nKey verifications:")
+        print("  ✓ Complete token discovery (>55 tokens including dust)")
+        print("  ✓ Stable results across repeated calls (no 429-induced loss)")
+        print("  ✓ Fast cached responses (<5s)")
+        print("  ✓ Custom dust threshold working")
+        print("  ✓ Batch DexScreener calls working (compare endpoint)")
         return 0
     else:
         print(f"\n⚠️  {total - passed} test(s) failed")

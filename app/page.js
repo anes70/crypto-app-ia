@@ -266,10 +266,12 @@ function ChainBadge({ chain }) {
   return <span className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[9px] font-semibold tracking-wider ${cfg.bg} ${cfg.text} ${cfg.border}`}>{cfg.label}</span>
 }
 
-function TokenRow({ token, onSelect }) {
+function TokenRow({ token, onSelect, assignments }) {
   const up = (token.priceChange24h ?? 0) >= 0
   const hasPnl = token.pnlUsd != null
   const pnlUp = (token.pnlUsd ?? 0) >= 0
+  const catId = assignments?.[cbKeyOf(token)]
+  const proto = catId ? computeProtocol(token, catId) : null
   return (
     <tr onClick={() => onSelect(token)} className="group cursor-pointer border-b border-white/[0.04] transition hover:bg-white/[0.03]">
       <td className="py-4 pl-5 pr-3">
@@ -279,7 +281,16 @@ function TokenRow({ token, onSelect }) {
             <img src={token.logo} alt={token.symbol} className="h-8 w-8 rounded-full ring-1 ring-white/10" onError={(e) => { e.currentTarget.style.display = 'none' }} />
           ) : (<div className="flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.06] text-[10px] font-semibold text-slate-300">{token.symbol.slice(0, 2)}</div>)}
           <div>
-            <div className="flex items-center gap-2"><span className="text-sm font-semibold text-slate-100">{token.symbol}</span><ChainBadge chain={token.chain} /></div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-slate-100">{token.symbol}</span>
+              <ChainBadge chain={token.chain} />
+              {proto && !proto.needsAvg && proto.slHit && (
+                <span className="inline-flex items-center rounded-md border border-[#ff5c72]/40 bg-[#ff5c72]/15 px-1.5 py-0.5 text-[9px] font-bold text-[#ff5c72]">🛑 SL</span>
+              )}
+              {proto && !proto.needsAvg && !proto.slHit && proto.inZone && (
+                <span className="inline-flex items-center rounded-md border border-[#1fe0a6]/40 bg-[#1fe0a6]/15 px-1.5 py-0.5 text-[9px] font-bold text-[#1fe0a6]">🎯 TP{proto.inZone.n} · {proto.inZone.sell}%</span>
+              )}
+            </div>
             <p className="text-[11px] text-slate-500">{token.name}</p>
           </div>
         </div>
@@ -311,7 +322,7 @@ function TokenRow({ token, onSelect }) {
   )
 }
 
-function TokenTable({ tokens, loading, onSelect }) {
+function TokenTable({ tokens, loading, onSelect, assignments }) {
   return (
     <div className="glass overflow-hidden rounded-2xl">
       <div className="flex items-center justify-between px-5 py-4">
@@ -345,7 +356,7 @@ function TokenTable({ tokens, loading, onSelect }) {
               </tr>
             )) : tokens.length === 0 ? (
               <tr><td colSpan={6} className="py-16 text-center text-sm text-slate-500">Aucun token detecte.</td></tr>
-            ) : tokens.map((t, i) => <TokenRow key={`${t.chain}-${t.address}-${i}`} token={t} onSelect={onSelect} />)}
+            ) : tokens.map((t, i) => <TokenRow key={`${t.chain}-${t.address}-${i}`} token={t} onSelect={onSelect} assignments={assignments} />)}
           </tbody>
         </table>
       </div>
@@ -1032,7 +1043,7 @@ function PnlEditor({ token, currentAvg, onSave, onClear }) {
   )
 }
 
-function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost, transactions, onAddTx, onRemoveTx }) {
+function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost, transactions, onAddTx, onRemoveTx, tpslAssignments, onAssignTpsl }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
@@ -1083,6 +1094,9 @@ function TokenDrawer({ token, onClose, costBasis, onSetCost, onClearCost, transa
             <div className="rounded-lg border border-white/[0.05] bg-white/[0.01] p-3"><p className="text-[9px] uppercase tracking-widest text-slate-500">Market Cap</p><p className="mono-num mt-1 text-slate-300">{formatUsd(token.marketCapUsd, { compact: true })}</p></div>
             <div className="rounded-lg border border-white/[0.05] bg-white/[0.01] p-3"><p className="text-[9px] uppercase tracking-widest text-slate-500">1h</p><p className={`mono-num mt-1 ${(token.priceChange1h ?? 0) >= 0 ? 'text-gain' : 'text-loss'}`}>{formatPct(token.priceChange1h)}</p></div>
           </div>
+
+          {/* Protocole TP/SL */}
+          <ProtocolPanel token={token} catId={tpslAssignments?.[cbKeyOf(token)] || null} onAssign={(id) => onAssignTpsl(cbKeyOf(token), id)} />
 
           {/* 7d Price History */}
           <PriceHistoryChart token={token} />
@@ -1320,6 +1334,144 @@ function WalletComparator({ addresses, dustThreshold }) {
 }
 
 // ============================================================================
+// Protocole Take Profit / Stop Loss (categories issues du site de l'utilisateur)
+// ============================================================================
+const TPSL_KEY = 'ledgerroom:tpslAssignments'
+const TPSL_CATEGORIES = {
+  A: {
+    label: 'Actions / stable', unit: 'pct', stopLoss: -20, slDisabled: false,
+    tiers: [{ min: 25, max: 35, sell: 5 }, { min: 50, max: 65, sell: 5 }, { min: 90, max: 110, sell: 10 }],
+    trailing: null
+  },
+  B1: {
+    label: 'Majors établis (BTC/ETH/SOL)', unit: 'mult', stopLoss: -50, slDisabled: false,
+    tiers: [{ min: 1.6, max: 1.8, sell: 5 }, { min: 2.5, max: 3, sell: 5 }, { min: 4, max: 5, sell: 10 }],
+    trailing: null
+  },
+  B2: {
+    label: 'Infra jeune (type HYPE)', unit: 'mult', stopLoss: -55, slDisabled: false,
+    tiers: [{ min: 2, max: 2.5, sell: 5 }, { min: 4, max: 5, sell: 5 }, { min: 7, max: 8, sell: 10 }, { min: 10, max: 12, sell: 10 }],
+    trailing: { afterTier: 2, drop: 25, sell: 10 }
+  },
+  C: {
+    label: 'Memecoins', unit: 'mult', stopLoss: -70, slDisabled: true,
+    tiers: [{ min: 1.5, max: 1.7, sell: 10 }, { min: 3, max: 4, sell: 10 }, { min: 7, max: 8, sell: 15 }, { min: 12, max: 15, sell: 15 }],
+    trailing: { afterTier: 1, drop: 35, sell: 15 }
+  }
+}
+
+function computeProtocol(token, catId) {
+  const cat = TPSL_CATEGORIES[catId]
+  if (!cat) return null
+  const avg = token.avgBuyPrice
+  const price = token.priceUsd
+  if (avg == null || avg <= 0 || price == null) return { cat, catId, needsAvg: true }
+  const toPrice = (v) => cat.unit === 'mult' ? avg * v : avg * (1 + v / 100)
+  const slPrice = avg * (1 + cat.stopLoss / 100)
+  const slHit = !cat.slDisabled && price <= slPrice
+  const tiers = cat.tiers.map((t, i) => {
+    const minP = toPrice(t.min)
+    const maxP = toPrice(t.max)
+    const state = price >= minP ? (price <= maxP ? 'zone' : 'above') : 'pending'
+    return { ...t, minP, maxP, state, n: i + 1 }
+  })
+  return {
+    cat, catId, needsAvg: false, slPrice, slHit, tiers,
+    inZone: tiers.find(t => t.state === 'zone') || null,
+    reached: tiers.filter(t => t.state !== 'pending').length,
+    next: tiers.find(t => t.state === 'pending') || null,
+    mult: price / avg
+  }
+}
+
+function tierLabel(cat, t) {
+  return cat.unit === 'mult' ? `x${t.min} → x${t.max}` : `+${t.min}% → +${t.max}%`
+}
+
+function ProtocolPanel({ token, catId, onAssign }) {
+  const proto = catId ? computeProtocol(token, catId) : null
+
+  return (
+    <div className="rounded-2xl border border-white/[0.08] bg-white/[0.015] p-5">
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#f59e0b] to-[#ff5c72]"><Target className="h-4 w-4 text-white" /></div>
+          <div>
+            <h3 className="font-display text-sm font-semibold">Protocole TP / SL</h3>
+            <p className="text-[10px] text-slate-500">Paliers de prise de profit & stop-loss</p>
+          </div>
+        </div>
+        <select
+          value={catId || ''}
+          onChange={(e) => onAssign(e.target.value || null)}
+          className="rounded-md border border-white/[0.08] bg-[#0d1017] px-2 py-1.5 text-[11px] text-slate-200 outline-none focus:border-[#5b8cff]/50"
+        >
+          <option value="">Aucune catégorie</option>
+          {Object.entries(TPSL_CATEGORIES).map(([id, c]) => <option key={id} value={id}>{id} · {c.label}</option>)}
+        </select>
+      </div>
+
+      {!catId ? (
+        <p className="rounded-lg border border-dashed border-white/[0.06] px-4 py-3 text-center text-[11px] text-slate-500">
+          Choisis une catégorie (A, B1, B2, C) pour activer les paliers de vente et le stop-loss de ce token.
+        </p>
+      ) : proto.needsAvg ? (
+        <p className="rounded-lg border border-dashed border-[#f59e0b]/25 bg-[#f59e0b]/[0.04] px-4 py-3 text-center text-[11px] text-[#f59e0b]">
+          Renseigne un prix d'achat moyen (section PnL ou transactions) pour calculer les niveaux.
+        </p>
+      ) : (
+        <div className="space-y-3">
+          {/* Statut global */}
+          <div className={`flex items-center justify-between rounded-lg border px-3 py-2 ${proto.slHit ? 'border-[#ff5c72]/40 bg-[#ff5c72]/10' : proto.inZone ? 'border-[#1fe0a6]/40 bg-[#1fe0a6]/10' : 'border-white/[0.06] bg-white/[0.01]'}`}>
+            <span className={`text-xs font-semibold ${proto.slHit ? 'text-[#ff5c72]' : proto.inZone ? 'text-[#1fe0a6]' : 'text-slate-300'}`}>
+              {proto.slHit ? '🛑 STOP-LOSS touché — envisager la sortie'
+                : proto.inZone ? `🎯 Palier ${proto.inZone.n} EN ZONE → vendre ${proto.inZone.sell}%`
+                : proto.next ? `En attente du palier ${proto.next.n} (${tierLabel(proto.cat, proto.next)})`
+                : '✅ Tous les paliers dépassés'}
+            </span>
+            <span className="mono-num text-xs text-slate-400">{proto.cat.unit === 'mult' ? `x${proto.mult.toFixed(2)}` : formatPct((proto.mult - 1) * 100)} depuis l'achat</span>
+          </div>
+
+          {/* Stop-loss */}
+          <div className="flex items-center justify-between rounded-lg border border-white/[0.05] bg-white/[0.01] px-3 py-2 text-[11px]">
+            <span className="flex items-center gap-1.5 text-slate-400"><Shield className="h-3 w-3 text-[#ff5c72]" />Stop-loss ({proto.cat.stopLoss}%)</span>
+            {proto.cat.slDisabled ? (
+              <span className="text-slate-500">désactivé · géré par taille de position</span>
+            ) : (
+              <span className={`mono-num ${proto.slHit ? 'font-semibold text-[#ff5c72]' : 'text-slate-200'}`}>
+                {formatUsd(proto.slPrice)} {proto.slHit ? '· TOUCHÉ' : `· à ${formatPct(((proto.slPrice - token.priceUsd) / token.priceUsd) * 100)}`}
+              </span>
+            )}
+          </div>
+
+          {/* Paliers */}
+          <div className="space-y-1.5">
+            {proto.tiers.map(t => (
+              <div key={t.n} className={`flex items-center justify-between rounded-lg border px-3 py-2 text-[11px] ${t.state === 'zone' ? 'border-[#1fe0a6]/40 bg-[#1fe0a6]/[0.07]' : t.state === 'above' ? 'border-white/[0.05] bg-white/[0.01] opacity-60' : 'border-white/[0.05] bg-white/[0.01]'}`}>
+                <span className="flex items-center gap-2">
+                  <span className={`flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold ${t.state === 'zone' ? 'bg-[#1fe0a6]/20 text-[#1fe0a6]' : t.state === 'above' ? 'bg-white/[0.08] text-slate-400' : 'bg-white/[0.05] text-slate-500'}`}>{t.state === 'above' ? '✓' : t.n}</span>
+                  <span className="text-slate-300">{tierLabel(proto.cat, t)}</span>
+                  <span className="mono-num text-slate-500">({formatUsd(t.minP)} – {formatUsd(t.maxP)})</span>
+                </span>
+                <span className={`mono-num font-semibold ${t.state === 'zone' ? 'text-[#1fe0a6]' : 'text-slate-400'}`}>vendre {t.sell}%</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Trailing stop */}
+          {proto.cat.trailing && (
+            <p className="flex items-center gap-1.5 rounded-lg border border-white/[0.05] bg-white/[0.01] px-3 py-2 text-[10px] text-slate-500">
+              <Zap className="h-3 w-3 shrink-0 text-[#f59e0b]" />
+              Trailing stop : actif après le palier {proto.cat.trailing.afterTier} — si chute de {proto.cat.trailing.drop}% depuis le plus haut → vendre {proto.cat.trailing.sell}%
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============================================================================
 // Main App
 // ============================================================================
 function App() {
@@ -1328,6 +1480,7 @@ function App() {
   const [transactions, setTransactions] = useState({}) // { "chain:address": [ {id, type, quantity, priceUsd, timestamp} ] }
   const [snapshots, setSnapshots] = useState([]) // [ { date: 'YYYY-MM-DD', totalUsd, tokenCount, ts } ]
   const [dustThreshold, setDustThreshold] = useState(0.05) // seuil "poussiere" en USD
+  const [tpslAssignments, setTpslAssignments] = useState({}) // { "chain:address": 'A'|'B1'|'B2'|'C' }
   const [tokens, setTokens] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -1348,6 +1501,8 @@ function App() {
       if (sn) { const arr = JSON.parse(sn); if (Array.isArray(arr)) setSnapshots(arr) }
       const dt = localStorage.getItem(DUST_KEY)
       if (dt != null && Number.isFinite(Number(dt))) setDustThreshold(Number(dt))
+      const tp = localStorage.getItem(TPSL_KEY)
+      if (tp) { const o = JSON.parse(tp); if (o && typeof o === 'object') setTpslAssignments(o) }
     } catch {}
   }, [])
 
@@ -1356,6 +1511,14 @@ function App() {
   useEffect(() => { try { localStorage.setItem(TX_KEY, JSON.stringify(transactions)) } catch {} }, [transactions])
   useEffect(() => { try { if (snapshots.length > 0) localStorage.setItem(SNAP_KEY, JSON.stringify(snapshots)) } catch {} }, [snapshots])
   useEffect(() => { try { localStorage.setItem(DUST_KEY, String(dustThreshold)) } catch {} }, [dustThreshold])
+  useEffect(() => { try { localStorage.setItem(TPSL_KEY, JSON.stringify(tpslAssignments)) } catch {} }, [tpslAssignments])
+
+  const assignTpsl = useCallback((key, id) => setTpslAssignments(prev => {
+    const n = { ...prev }
+    if (id) n[key] = id
+    else delete n[key]
+    return n
+  }), [])
 
   const totalCount = addresses.solana.length + addresses.base.length
 
@@ -1493,7 +1656,7 @@ function App() {
             )}
 
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-              <div className="lg:col-span-2"><TokenTable tokens={tokens} loading={loading && tokens.length === 0} onSelect={setSelected} /></div>
+              <div className="lg:col-span-2"><TokenTable tokens={tokens} loading={loading && tokens.length === 0} onSelect={setSelected} assignments={tpslAssignments} /></div>
               <AllocationChart tokens={tokens} loading={loading && tokens.length === 0} />
             </div>
 
@@ -1518,6 +1681,8 @@ function App() {
         transactions={transactions}
         onAddTx={addTx}
         onRemoveTx={removeTx}
+        tpslAssignments={tpslAssignments}
+        onAssignTpsl={assignTpsl}
       />
 
       {showGlobal && <GlobalAnalysisModal tokens={tokens} onClose={() => setShowGlobal(false)} />}

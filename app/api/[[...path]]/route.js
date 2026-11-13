@@ -66,17 +66,32 @@ async function getSolanaBalances(owner) {
 // ============================================================================
 // Base (EVM) RPC + Alchemy optionnel
 // ============================================================================
-async function evmRpc(url, method, params) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-    cache: 'no-store'
-  })
-  if (!res.ok) throw new Error(`EVM RPC ${res.status}`)
-  const j = await res.json()
-  if (j.error) throw new Error(j.error.message || 'EVM RPC error')
-  return j.result
+async function evmRpc(url, method, params, tries = 4) {
+  let lastErr = null
+  for (let i = 0; i < tries; i++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        cache: 'no-store'
+      })
+      if (!res.ok) {
+        const err = new Error(`EVM RPC ${res.status}`)
+        err.rateLimited = res.status === 429
+        throw err
+      }
+      const j = await res.json()
+      if (j.error) throw new Error(j.error.message || 'EVM RPC error')
+      return j.result
+    } catch (e) {
+      lastErr = e
+      // Retry uniquement sur rate-limit, avec backoff exponentiel
+      if (e.rateLimited && i < tries - 1) { await new Promise(r => setTimeout(r, 600 * Math.pow(2, i))); continue }
+      throw e
+    }
+  }
+  throw lastErr
 }
 
 async function getBaseNative(addr) {
@@ -88,24 +103,73 @@ async function getBaseNative(addr) {
 async function getBaseErc20ViaAlchemy(addr) {
   if (!CONFIG.alchemyBase) return []
   const url = `https://base-mainnet.g.alchemy.com/v2/${CONFIG.alchemyBase}`
+  const listKey = `erc20:base:${addr.toLowerCase()}`
+  const staleKey = `erc20stale:base:${addr.toLowerCase()}`
+  const cachedList = cacheGet(listKey)
+  if (cachedList) return cachedList
   try {
-    const balRes = await evmRpc(url, 'alchemy_getTokenBalances', [addr, 'erc20'])
-    const tokens = (balRes?.tokenBalances || []).filter(t => t.tokenBalance && t.tokenBalance !== '0x0' && t.tokenBalance !== '0x')
-    const withMeta = await Promise.all(tokens.slice(0, 60).map(async (t) => {
-      try {
-        const meta = await evmRpc(url, 'alchemy_getTokenMetadata', [t.contractAddress])
-        const decimals = meta?.decimals ?? 18
-        const raw = BigInt(t.tokenBalance)
-        const amt = Number(raw) / Math.pow(10, decimals)
-        if (amt <= 0) return null
-        return { contract: t.contractAddress.toLowerCase(), amount: amt, decimals, symbol: meta?.symbol || null, name: meta?.name || null, logo: meta?.logo || null }
-      } catch { return null }
-    }))
-    return withMeta.filter(Boolean)
+    // 1. Soldes avec pagination (max 3 pages = 300 tokens)
+    let tokens = []
+    let pageKey = null
+    for (let page = 0; page < 3; page++) {
+      const params = pageKey ? [addr, 'erc20', { pageKey }] : [addr, 'erc20']
+      const balRes = await evmRpc(url, 'alchemy_getTokenBalances', params)
+      tokens.push(...(balRes?.tokenBalances || []).filter(t => t.tokenBalance && t.tokenBalance !== '0x0' && t.tokenBalance !== '0x'))
+      pageKey = balRes?.pageKey || null
+      if (!pageKey) break
+    }
+    tokens = tokens.slice(0, 300)
+
+    // 2. Metadonnees par lots de 8 (evite les 429 Alchemy) + cache 24h + retry
+    const out = []
+    for (let i = 0; i < tokens.length; i += 8) {
+      const part = await Promise.all(tokens.slice(i, i + 8).map(async (t) => {
+        try {
+          const meta = await alchemyMetaCached(url, t.contractAddress)
+          const decimals = meta?.decimals ?? 18
+          const raw = BigInt(t.tokenBalance)
+          const amt = Number(raw) / Math.pow(10, decimals)
+          if (amt <= 0) return null
+          return { contract: t.contractAddress.toLowerCase(), amount: amt, decimals, symbol: meta?.symbol || null, name: meta?.name || null, logo: meta?.logo || null }
+        } catch (e) {
+          console.error('[alchemy] metadata perdue pour', t.contractAddress, e.message)
+          return null
+        }
+      }))
+      out.push(...part.filter(Boolean))
+    }
+    cacheSet(listKey, out, 55 * 1000) // lisse portfolio + comparateur + auto-refresh 60s
+    cacheSet(staleKey, out, 24 * 60 * 60 * 1000) // copie de secours longue duree
+    return out
   } catch (err) {
-    console.error('[alchemy] erreur:', err)
+    console.error('[alchemy] erreur:', err.message)
+    // Fallback : derniere liste connue plutot que de faire disparaitre les tokens
+    const stale = cacheGet(staleKey)
+    if (stale) {
+      console.warn('[alchemy] utilisation de la copie de secours pour', addr)
+      return stale
+    }
     return []
   }
+}
+
+// Metadonnees de contrat immuables -> cache 24h + 3 tentatives avec backoff
+async function alchemyMetaCached(url, contract) {
+  const ck = `meta:base:${contract.toLowerCase()}`
+  const cached = cacheGet(ck)
+  if (cached) return cached
+  let lastErr = null
+  for (let i = 0; i < 3; i++) {
+    try {
+      const meta = await evmRpc(url, 'alchemy_getTokenMetadata', [contract])
+      cacheSet(ck, meta || {}, 24 * 60 * 60 * 1000)
+      return meta || {}
+    } catch (e) {
+      lastErr = e
+      if (i < 2) await new Promise(r => setTimeout(r, 350 * (i + 1)))
+    }
+  }
+  throw lastErr
 }
 
 // ============================================================================
@@ -114,6 +178,22 @@ async function getBaseErc20ViaAlchemy(addr) {
 const NATIVE_PROXY = {
   solana: 'So11111111111111111111111111111111111111112', // wSOL
   base: '0x4200000000000000000000000000000000000006' // wETH sur Base
+}
+
+function shapeDexPair(best) {
+  return {
+    symbol: best.baseToken?.symbol || null,
+    name: best.baseToken?.name || null,
+    priceUsd: best.priceUsd ? Number(best.priceUsd) : null,
+    priceChange24h: best.priceChange?.h24 ?? null,
+    priceChange1h: best.priceChange?.h1 ?? null,
+    liquidityUsd: best.liquidity?.usd ?? null,
+    volume24hUsd: best.volume?.h24 ?? null,
+    fdvUsd: best.fdv ?? null,
+    marketCapUsd: best.marketCap ?? null,
+    logo: best.info?.imageUrl || null,
+    dexUrl: best.url || null
+  }
 }
 
 async function getDexData(chain, address) {
@@ -125,20 +205,39 @@ async function getDexData(chain, address) {
     const pairs = (j.pairs || []).filter(p => (chain === 'solana' && p.chainId === 'solana') || (chain === 'base' && p.chainId === 'base'))
     if (pairs.length === 0) return null
     const best = pairs.sort((a,b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0))[0]
-    return {
-      symbol: best.baseToken?.symbol || null,
-      name: best.baseToken?.name || null,
-      priceUsd: best.priceUsd ? Number(best.priceUsd) : null,
-      priceChange24h: best.priceChange?.h24 ?? null,
-      priceChange1h: best.priceChange?.h1 ?? null,
-      liquidityUsd: best.liquidity?.usd ?? null,
-      volume24hUsd: best.volume?.h24 ?? null,
-      fdvUsd: best.fdv ?? null,
-      marketCapUsd: best.marketCap ?? null,
-      logo: best.info?.imageUrl || null,
-      dexUrl: best.url || null
-    }
+    return shapeDexPair(best)
   } catch { return null }
+}
+
+// Prix groupes : jusqu'a 30 adresses par appel DexScreener (evite le rate-limit
+// qui rendait des prix null -> tokens masques a tort par le filtre poussiere)
+async function getDexDataBatch(chain, addresses) {
+  const map = new Map()
+  const uniq = [...new Set(addresses)]
+  const chunks = []
+  for (let i = 0; i < uniq.length; i += 30) chunks.push(uniq.slice(i, i + 30))
+  await Promise.all(chunks.map(async (chunk) => {
+    try {
+      const res = await fetch(`${CONFIG.dexscreener}/tokens/${chunk.join(',')}`, { cache: 'no-store' })
+      if (!res.ok) return
+      const j = await res.json()
+      const byToken = new Map()
+      for (const p of (j.pairs || [])) {
+        if ((chain === 'solana' && p.chainId !== 'solana') || (chain === 'base' && p.chainId !== 'base')) continue
+        let key = p.baseToken?.address || ''
+        if (!key) continue
+        if (chain === 'base') key = key.toLowerCase()
+        const arr = byToken.get(key) || []
+        arr.push(p)
+        byToken.set(key, arr)
+      }
+      for (const [key, pairs] of byToken) {
+        const best = pairs.sort((a, b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0))[0]
+        map.set(key, shapeDexPair(best))
+      }
+    } catch {}
+  }))
+  return map
 }
 
 // ============================================================================
@@ -208,11 +307,17 @@ async function buildPortfolio({ solana = [], base = [], costBasis = {}, dustThre
   // 2. Prix natifs SOL/ETH via CoinGecko
   const nativePrices = await getNativePrices()
 
-  // 3. Enrichir chaque token avec DexScreener
-  const positions = await Promise.all(raw.map(async (r) => {
+  // 3. Enrichir chaque token avec DexScreener (appels groupes par 30)
+  const addrFor = (r) => r.address === 'native' ? NATIVE_PROXY[r.chain] : r.address
+  const [solDex, baseDex] = await Promise.all([
+    getDexDataBatch('solana', raw.filter(r => r.chain === 'solana').map(addrFor)),
+    getDexDataBatch('base', raw.filter(r => r.chain === 'base').map(r => addrFor(r).toLowerCase()))
+  ])
+
+  const positions = raw.map((r) => {
     const isNative = r.address === 'native'
     const meta = isNative ? NATIVE_META[r.chain] : null
-    const dex = await getDexData(r.chain, r.address)
+    const dex = r.chain === 'solana' ? solDex.get(addrFor(r)) : baseDex.get(addrFor(r).toLowerCase())
 
     let priceUsd = dex?.priceUsd ?? null
     let priceChange24h = dex?.priceChange24h ?? null
@@ -257,7 +362,7 @@ async function buildPortfolio({ solana = [], base = [], costBasis = {}, dustThre
       dexUrl: dex?.dexUrl ?? null,
       isNative
     }
-  }))
+  })
 
   const all = positions.filter(p => p.quantity > 0)
   // Filtre "poussiere" : les actifs valant moins de 5 centimes (ou sans prix
@@ -312,9 +417,15 @@ async function buildComparison(wallets, dustThreshold = DEFAULT_DUST_USD) {
     }
   }
   const nativePrices = await getNativePrices()
+  const uniqueList = [...unique.entries()]
+  const dexAddr = (b) => b.tokenAddress === 'native' ? NATIVE_PROXY[b.chain] : b.tokenAddress
+  const [solDex, baseDex] = await Promise.all([
+    getDexDataBatch('solana', uniqueList.filter(([, b]) => b.chain === 'solana').map(([, b]) => dexAddr(b))),
+    getDexDataBatch('base', uniqueList.filter(([, b]) => b.chain === 'base').map(([, b]) => dexAddr(b).toLowerCase()))
+  ])
   const priceMap = new Map()
-  await Promise.all([...unique.entries()].map(async ([k, b]) => {
-    const dex = await getDexData(b.chain, b.tokenAddress)
+  for (const [k, b] of uniqueList) {
+    const dex = b.chain === 'solana' ? solDex.get(dexAddr(b)) : baseDex.get(dexAddr(b).toLowerCase())
     let priceUsd = dex?.priceUsd ?? null
     let priceChange24h = dex?.priceChange24h ?? null
     if (b.tokenAddress === 'native' && priceUsd == null) {
@@ -328,7 +439,7 @@ async function buildComparison(wallets, dustThreshold = DEFAULT_DUST_USD) {
       : (dex?.symbol || b.symbol || b.tokenAddress.slice(0, 4).toUpperCase())
     const logo = isNative ? NATIVE_META[b.chain].logo : (dex?.logo || b.logo || null)
     priceMap.set(k, { priceUsd, priceChange24h, symbol, logo })
-  }))
+  }
 
   // 3. Resume par wallet
   return wallets.map((w, i) => {
